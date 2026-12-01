@@ -14,8 +14,12 @@ class DiscPump():
         # Waited on, and the answer read. A build for a board without the
         # pump answers CMD_INVALID to this and to every power command after
         # it; unread, the run went on adding reagent and never aspirated.
+        # The wait outlasts the firmware's handler, which gives a pump that
+        # does not answer up to 38 s before reporting CMD_EXECUTION_ERROR.
+        # That status is not judged: the handler also reports it on the first
+        # initialization after power-up, pump or no pump.
         status = self.fc.send_command_blocking(
-            CMD_SET.INITIALIZE_DISC_PUMP, MCU_CONSTANTS.TTP_MAX_PW)
+            CMD_SET.INITIALIZE_DISC_PUMP, MCU_CONSTANTS.TTP_MAX_PW, timeout=60)
         if status == COMMAND_STATUS.CMD_INVALID:
             raise DeviceError(
                 "The controller refused the disc pump: it runs the v4s "

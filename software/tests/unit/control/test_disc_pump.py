@@ -134,6 +134,16 @@ def test_power_commands_wait_seconds_not_the_default_thirty(pump):
     assert pump.fc.timeouts[1:] == [(CMD_SET.SET_PUMP_PWR_OPEN_LOOP, 2)] * 2
 
 
+def test_the_initialization_wait_outlasts_the_firmware(pump):
+    """The firmware's handler gives an unresponsive pump up to 38 s -- 2 s for
+    its port, then six register writes of three 2 s tries each (TTP.cpp) --
+    before it answers CMD_EXECUTION_ERROR. A shorter wait here turned that
+    answer into a timeout at launch."""
+    command, timeout = pump.fc.timeouts[0]
+    assert command == CMD_SET.INITIALIZE_DISC_PUMP
+    assert timeout > 38
+
+
 def test_a_pump_built_alone_gets_a_private_run_control():
     one = DiscPump(RecordingController())
     another = DiscPump(RecordingController())
