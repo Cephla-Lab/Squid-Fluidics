@@ -135,7 +135,7 @@ uint8_t RheoLink::begin(TwoWire &w, uint8_t address, uint8_t p_min, uint8_t p_ma
   DEPENDENCIES: Wire.h
   -----------------------------------------------------------------------------
 */
-uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
+uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data, uint8_t max_retries) {
   uint8_t checksum;
   uint8_t err;
   uint8_t retry_count = 0;
@@ -145,7 +145,7 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
   }
   
   // Retry loop for robust communication: one attempt plus up to
-  // RheoLink_MAX_RETRIES retries, then give up with the last error.
+  // max_retries retries, then give up with the last error.
   // The exit must not depend on the counter still advancing: it used to
   // stop at the limit while the loop condition still held, so a bus that
   // never answers (valve unpowered or unplugged) spun here forever, and
@@ -167,7 +167,7 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
     w_->endTransmission();
 
     // Done on success, or once the retries are spent
-    if (err == 0 || retry_count >= RheoLink_MAX_RETRIES) {
+    if (err == 0 || retry_count >= max_retries) {
       break;
     }
 
@@ -206,12 +206,12 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
   DEPENDENCIES: Wire.h
   -----------------------------------------------------------------------------
 */
-uint8_t RheoLink::read_register(RheoLinkCommand_t target){
+uint8_t RheoLink::read_register(RheoLinkCommand_t target, uint8_t max_retries){
   if (!init_){
     return 22;
   }
   
-  uint8_t err = this->send_command(target);
+  uint8_t err = this->send_command(target, 'x', max_retries);  // 'x': RheoLink_DUMMY_DATA
 
   // If there was a problem connecting, return an error
   if(err != 0){
@@ -228,7 +228,7 @@ uint8_t RheoLink::read_register(RheoLinkCommand_t target){
     bytes_received = w_->requestFrom(address_, 3, true);
 
     // Done on data, or once the retries are spent
-    if (bytes_received > 0 || retry_count >= RheoLink_MAX_RETRIES) {
+    if (bytes_received > 0 || retry_count >= max_retries) {
       break;
     }
 
