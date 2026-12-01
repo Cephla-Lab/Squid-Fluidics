@@ -23,7 +23,7 @@ pio test -e native                  # Unit tests of bus_rules.h on this machine
 pio device monitor                  # Serial monitor (2000000 baud)
 ```
 
-Name the target when uploading. `default_envs` is `teensy41` alone so that a bare `pio run -t upload` flashes one build; with both listed it flashed them in turn and left the v4s build on the board.
+Name the target when uploading. `default_envs` is `teensy41` alone; `platformio.ini` says why.
 
 Source files are in `firmware/` root (not `src/`), configured via `platformio.ini` with `src_dir = .`.
 
@@ -65,7 +65,7 @@ These must stay in sync. Same applies to `VALVE_POSITIONS`/`ValvesStates_t` and 
 
 The status-packet offsets that are not fixed by position (valve slots 6–10 and 17; flow slots 23, 25, 15 for index 1, 2, 0) and the selector-valve address rules live in `firmware/bus_rules.h`, mirrored in `_def.py` (`VALVE_POS_OFFSETS`, `FLOW_SLOT_OFFSETS`), `fluidics/control/valve_address.py` and `flow_sensor.py` (`PACKET_SLOT_BY_INDEX`). `tests/unit/control/test_firmware_mirror.py` compares both sides — change both together.
 
-Every status packet says what sent it: byte 18 (`IDENTITY_OFFSET`) carries the board the build is for in its high nibble (`BoardId_t`) and `PROTOCOL_VERSION` in its low one — both in `bus_rules.h`, mirrored in `_def.py` (`BOARD_ID`, `PROTOCOL_VERSION`). Firmware flashed before the byte existed sends 0. Bump `PROTOCOL_VERSION` on both sides with any change to a command, a payload or the packet; the host refuses a version that is not its own.
+Every status packet says what sent it: byte 18 (`IDENTITY_OFFSET`) carries the board the build is for in its high nibble (`BoardId_t`) and `PROTOCOL_VERSION` in its low one — both in `bus_rules.h`, mirrored in `_def.py` (`BOARD_ID`, `PROTOCOL_VERSION`). Firmware flashed before the byte existed sends 0. The host refuses a `PROTOCOL_VERSION` that is not its own; `bus_rules.h` says when to bump it.
 
 ### Software Module Structure
 
@@ -73,8 +73,8 @@ Every status packet says what sent it: byte 18 (`IDENTITY_OFFSET`) carries the b
 - **`fluidics/control/syringe_pump.py`** — Tecan XCalibur syringe pump control (uses `tecancavro/` submodule); has simulation class
 - **`fluidics/control/selector_valve.py`** — `SelectorValveSystem` manages cascaded multi-port rotary valve routing with port-to-reagent mapping
 - **`fluidics/control/temperature_controller.py`** — TCM temperature controller: an ASCII protocol over serial, each reply checked against the parameter asked for; polls temperature and the TEC's output voltage and current for the GUI; has simulation class
-- **`fluidics/control/disc_pump.py`** — Peristaltic disc pump wrapper
-- **`fluidics/control/firmware.py`** — `check_firmware(status, config)`: judges the identity a status packet reports. Bring-up (`build_devices`) calls it right after `CLEAR`: another protocol version, or the v4s build under an Open Chamber config (it refuses the disc pump), raises; firmware that predates the identity byte is reported as a `firmware` issue and the rig comes up
+- **`fluidics/control/disc_pump.py`** — Peristaltic disc pump wrapper; raises at construction when the controller's build refuses the pump (the v4s one), so an Open Chamber rig cannot start without aspiration
+- **`fluidics/control/firmware.py`** — `check_firmware(status)`: judges the identity a status packet reports. Bring-up (`build_devices`) calls it right after `CLEAR`: another protocol version raises; firmware that predates the identity byte is reported as a `firmware` issue and the rig comes up. `upload_advice(board)` names the command that flashes a board's build. What a board cannot do is not judged here — the driver that asked reads the firmware's `CMD_INVALID`
 - **`fluidics/control/valve_address.py`** — selector-valve I2C address rules (mirroring `bus_rules.h`), each valve's effective address, and `readdress_valve()`, which `software/readdress_valve.py` runs to move a valve to a new address on the bench (e.g. off 0x10 for a flow sensor on J20)
 - **`fluidics/control/_def.py`** — Shared constants (command IDs, valve positions, sensor params, PID limits)
 - **`fluidics/sequences.py`** — Sequence loading/saving/validation with pydantic discriminated union models

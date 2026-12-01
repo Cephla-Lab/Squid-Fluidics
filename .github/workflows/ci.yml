@@ -73,8 +73,7 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio
 
-      # Both targets by name: platformio.ini's default is teensy41 alone, so
-      # that a bare `pio run -t upload` flashes one build.
+      # Both targets by name: platformio.ini's default is teensy41 alone.
       - name: Build firmware
         run: pio run -e teensy41 -e teensy41_v4s
         working-directory: firmware

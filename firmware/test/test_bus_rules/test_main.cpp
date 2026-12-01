@@ -57,11 +57,6 @@ void test_identity_byte_is_board_high_nibble_protocol_low_nibble(void) {
   TEST_ASSERT_EQUAL_HEX8(0x20 | PROTOCOL_VERSION, identity_byte(BOARD_ID_V4S));
 }
 
-void test_identity_is_never_the_zero_old_firmware_sends(void) {
-  TEST_ASSERT_NOT_EQUAL(0, identity_byte(BOARD_ID) & 0x0F);
-  TEST_ASSERT_NOT_EQUAL(0, identity_byte(BOARD_ID) >> 4);
-}
-
 int main(int argc, char **argv) {
   UNITY_BEGIN();
   RUN_TEST(test_valve_address_valid_accepts_the_idex_range);
@@ -70,6 +65,5 @@ int main(int argc, char **argv) {
   RUN_TEST(test_flow_slot_for_bus);
   RUN_TEST(test_packet_bytes_are_claimed_once_and_never_in_fixed_fields);
   RUN_TEST(test_identity_byte_is_board_high_nibble_protocol_low_nibble);
-  RUN_TEST(test_identity_is_never_the_zero_old_firmware_sends);
   return UNITY_END();
 }

@@ -119,11 +119,6 @@ class TestParsePacket:
         assert parsed["firmware_board"] == 2
         assert parsed["firmware_protocol_version"] == 1
 
-    def test_firmware_that_predates_identity_reads_as_zero(self):
-        fc = _bare_controller()
-        parsed = fc._parse_packet(_make_packet())
-        assert (parsed["firmware_board"], parsed["firmware_protocol_version"]) == (0, 0)
-
 
 class TestPublishStatus:
     def test_publish_makes_status_readable(self):

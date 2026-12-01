@@ -67,7 +67,7 @@ Communicates with Teensy at 2,000,000 baud using COBS framing. Commands are 15-b
 
 So do `VALVE_POS_OFFSETS` / `FLOW_SLOT_OFFSETS` (`firmware/bus_rules.h`) and the valve-address constants in `fluidics/control/valve_address.py` (`SELECTORVALVE_ADDRS`, `SELECTORVALVE_MAX`, `SLF3X_ADDRESS`); `tests/unit/control/test_firmware_mirror.py` checks all of them.
 
-The firmware's identity rides status byte 18 (`IDENTITY_OFFSET`, `BOARD_ID`, `PROTOCOL_VERSION` — mirrored from `bus_rules.h` the same way). `fluidics/control/firmware.py` judges it at bring-up; bump `PROTOCOL_VERSION` on both sides with any wire change.
+The firmware's identity rides status byte 18 (`IDENTITY_OFFSET`, `BOARD_ID`, `PROTOCOL_VERSION` — mirrored from `bus_rules.h` the same way). `fluidics/control/firmware.py` judges it at bring-up; `bus_rules.h` says when to bump `PROTOCOL_VERSION`.
 
 ### Hardware Abstraction Layers
 

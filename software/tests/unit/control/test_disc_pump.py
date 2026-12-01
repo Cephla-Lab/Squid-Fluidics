@@ -4,9 +4,9 @@
 
 import pytest
 
-from fluidics.control._def import CMD_SET, MCU_CONSTANTS
+from fluidics.control._def import CMD_SET, COMMAND_STATUS, MCU_CONSTANTS
 from fluidics.control.disc_pump import DiscPump
-from fluidics.errors import AbortRequested, RunControl
+from fluidics.errors import AbortRequested, DeviceError, RunControl
 
 
 class RecordingController:
@@ -19,7 +19,7 @@ class RecordingController:
 
     def send_command_blocking(self, command, *args, timeout=30):
         self.sent.append((command, *args))
-        self.timeouts.append(timeout)
+        self.timeouts.append((command, timeout))
 
 
 @pytest.fixture
@@ -30,6 +30,26 @@ def pump():
 def power_commands(pump):
     return [args[0] for command, *args in pump.fc.sent
             if command == CMD_SET.SET_PUMP_PWR_OPEN_LOOP]
+
+
+class TestAControllerWithoutADiscPump:
+    """The v4s firmware build answers CMD_INVALID to every disc-pump command.
+    Unread, that answer let an Open Chamber run add reagent and never
+    aspirate."""
+
+    class Refusing(RecordingController):
+        def send_command_blocking(self, command, *args, timeout=30):
+            super().send_command_blocking(command, *args, timeout=timeout)
+            return COMMAND_STATUS.CMD_INVALID
+
+    def test_the_refusal_stops_the_pump_being_built(self):
+        with pytest.raises(DeviceError, match="refused the disc pump"):
+            DiscPump(self.Refusing(), RunControl())
+
+    def test_it_names_the_build_that_has_one(self):
+        with pytest.raises(DeviceError) as refused:
+            DiscPump(self.Refusing(), RunControl())
+        assert "pio run -e teensy41 -t upload" in str(refused.value)
 
 
 class TestAspirate:
@@ -111,7 +131,7 @@ def test_power_commands_wait_seconds_not_the_default_thirty(pump):
     default only ever costs time on a dead MCU -- with make_safe waiting."""
     pump.start(0.3)
     pump.stop()
-    assert pump.fc.timeouts == [2, 2]
+    assert pump.fc.timeouts[1:] == [(CMD_SET.SET_PUMP_PWR_OPEN_LOOP, 2)] * 2
 
 
 def test_a_pump_built_alone_gets_a_private_run_control():

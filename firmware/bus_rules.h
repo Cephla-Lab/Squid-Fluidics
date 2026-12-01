@@ -68,8 +68,9 @@ enum BoardId_t {
 #define BOARD_ID BOARD_ID_V2_V3
 #endif
 
-static_assert(PROTOCOL_VERSION >= 1 && PROTOCOL_VERSION <= 15,
-              "the protocol version rides one nibble, and 0 means old firmware");
+static_assert(PROTOCOL_VERSION >= 1 && PROTOCOL_VERSION <= 15
+              && BOARD_ID >= 1 && BOARD_ID <= 15,
+              "board id and protocol version ride one nibble each, and 0 means old firmware");
 
 inline uint8_t identity_byte(uint8_t board_id) {
   return (uint8_t)((board_id << 4) | PROTOCOL_VERSION);

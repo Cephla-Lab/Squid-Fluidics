@@ -1,7 +1,8 @@
 import logging
-from ._def import CMD_SET, MCU_CONSTANTS
+from ._def import BOARD_ID, CMD_SET, COMMAND_STATUS, MCU_CONSTANTS
+from .firmware import upload_advice
 
-from ..errors import RunControl
+from ..errors import DeviceError, RunControl
 
 _logger = logging.getLogger(__name__)
 
@@ -10,7 +11,18 @@ class DiscPump():
     def __init__(self, fluid_controller, run_control=None):
         self.fc = fluid_controller
         self.run_control = run_control if run_control is not None else RunControl()
-        self.fc.send_command(CMD_SET.INITIALIZE_DISC_PUMP, MCU_CONSTANTS.TTP_MAX_PW)
+        # Waited on, and the answer read. A build for a board without the
+        # pump answers CMD_INVALID to this and to every power command after
+        # it; unread, the run went on adding reagent and never aspirated.
+        status = self.fc.send_command_blocking(
+            CMD_SET.INITIALIZE_DISC_PUMP, MCU_CONSTANTS.TTP_MAX_PW)
+        if status == COMMAND_STATUS.CMD_INVALID:
+            raise DeviceError(
+                "The controller refused the disc pump: it runs the v4s "
+                "firmware build, which has none. On a V2/V3 board, flash its "
+                f"own build from firmware/: {upload_advice(BOARD_ID.V2_V3)}. A "
+                "FLUIDICS V4 SIMPLE board has no disc pump and cannot run "
+                "Open Chamber.")
         _logger.info("Disc pump initialized.")
 
     def _set_power(self, power):

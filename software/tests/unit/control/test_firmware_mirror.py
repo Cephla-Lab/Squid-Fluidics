@@ -132,6 +132,8 @@ SCALAR_MIRRORS = [
     ("SLF3X_IPA", MCU_CONSTANTS.SLF3X_IPA, "SLF3X.h", "SLF3X_MEDIUM_IPA"),
     ("MEDIUM_WATER", MCU_CONSTANTS.MEDIUM_WATER, "SLF3X.h", "SLF3X_MEDIUM_WATER"),
     ("MEDIUM_IPA", MCU_CONSTANTS.MEDIUM_IPA, "SLF3X.h", "SLF3X_MEDIUM_IPA"),
+    ("PROTOCOL_VERSION", _def.PROTOCOL_VERSION, "bus_rules.h", "PROTOCOL_VERSION"),
+    ("IDENTITY_OFFSET", _def.IDENTITY_OFFSET, "bus_rules.h", "IDENTITY_OFFSET"),
 ]
 
 
@@ -183,25 +185,14 @@ class TestPacketAndAddressMirrors:
 
 
 class TestIdentityMirrors:
-    """The identity byte (bus_rules.h) against the host, and the PlatformIO
-    targets the host's reflash advice names."""
-
-    def test_protocol_version(self):
-        assert _def.PROTOCOL_VERSION == parse_define("bus_rules.h", "PROTOCOL_VERSION")
-
-    def test_identity_byte_offset(self):
-        assert _def.IDENTITY_OFFSET == parse_define("bus_rules.h", "IDENTITY_OFFSET")
+    """The boards the identity byte can name (bus_rules.h) against the host,
+    and the PlatformIO targets the host's reflash advice names. The byte's
+    offset and the protocol version are rows of SCALAR_MIRRORS."""
 
     def test_board_ids_match_exactly(self):
         firmware = parse_enum("bus_rules.h", "BoardId_t")
         assert {name.removeprefix("BOARD_ID_"): value
                 for name, value in firmware.items()} == _members(_def.BOARD_ID)
-
-    def test_the_identity_byte_is_no_other_fields(self):
-        taken = set(_def.VALVE_POS_OFFSETS)
-        for offset in _def.FLOW_SLOT_OFFSETS:
-            taken |= {offset, offset + 1}
-        assert _def.IDENTITY_OFFSET not in taken
 
 
 def _platformio():
@@ -211,26 +202,30 @@ def _platformio():
     return ini
 
 
+def _upload_targets():
+    """Board id -> the target firmware.py's advice names for it."""
+    from fluidics.control.firmware import BOARDS
+    return {board: target for board, (_, target) in BOARDS.items()}
+
+
 class TestUploadTargets:
     def test_a_bare_upload_flashes_one_build(self):
-        """`pio run -t upload` processes every default env in turn. With both
-        Teensy targets listed it flashed one after the other and left the v4s
-        build -- which refuses the disc pump -- on whatever board was
-        plugged in."""
+        """Why: firmware/platformio.ini, at default_envs."""
         defaults = _platformio()["platformio"]["default_envs"].split(",")
         assert [env.strip() for env in defaults] == ["teensy41"]
 
-    def test_each_board_has_the_target_the_reflash_advice_names(self):
-        from fluidics.control.firmware import UPLOAD_ENVS
-        ini = _platformio()
-        assert set(UPLOAD_ENVS) == set(_members(_def.BOARD_ID).values())
-        for env in UPLOAD_ENVS.values():
-            assert ini.has_section(f"env:{env}"), f"no [env:{env}] in platformio.ini"
+    def test_every_board_has_a_target_and_every_teensy_target_a_board(self):
+        """A board the advice cannot name a command for, or a target no
+        board id stands for, is a build the host cannot tell apart."""
+        targets = _upload_targets()
+        assert set(targets) == set(_members(_def.BOARD_ID).values())
+        teensy_envs = {section.removeprefix("env:") for section in _platformio().sections()
+                       if section.startswith("env:") and section != "env:native"}
+        assert set(targets.values()) == teensy_envs
 
     def test_only_the_v4s_target_builds_the_v4s_profile(self):
-        from fluidics.control.firmware import UPLOAD_ENVS
         ini = _platformio()
-        flags = {board: ini.get(f"env:{env}", "build_flags", fallback="")
-                 for board, env in UPLOAD_ENVS.items()}
+        flags = {board: ini.get(f"env:{target}", "build_flags", fallback="")
+                 for board, target in _upload_targets().items()}
         assert "BOARD_V4S" in flags[_def.BOARD_ID.V4S]
         assert "BOARD_V4S" not in flags[_def.BOARD_ID.V2_V3]

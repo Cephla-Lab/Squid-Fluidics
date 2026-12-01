@@ -11,8 +11,9 @@ reference.
 module knowing about Qt: the GUI shows a QMessageBox naming the tab that will
 be missing, the CLI takes the default and prints. It is called only for
 what a bring-up survives by design -- a device left out (no temperature
-controller, no flow sensors) or a configured mode switched off because
-nothing would act on it (draw protection); anything else raises.
+controller, no flow sensors), a configured mode switched off because
+nothing would act on it (draw protection), or firmware that runs but should
+be reflashed; anything else raises.
 """
 
 import logging
@@ -228,14 +229,15 @@ def build_devices(config, simulation=False, on_issue=None, run_control=None,
         # it as "not responding".
         controller.clear()
 
-        # Before anything else is asked of it. The wrong build does not fail
-        # loudly on its own -- the v4s one answers CMD_INVALID to the disc
-        # pump and the run carries on without aspirating -- so it is judged
-        # here, off the packet clear() has just waited for.
+        # Judged before anything else is asked of it, off the packet clear()
+        # has just waited for (why: control/firmware.py).
         status = controller.get_mcu_status()
-        _logger.info("Controller firmware: board id %s, protocol version %s.",
-                     status["firmware_board"], status["firmware_protocol_version"])
-        notice = check_firmware(status, config)
+        if not simulation:
+            # Not for the simulated twin a run is priced on: its line would
+            # sit in the run log beside the real controller's.
+            _logger.info("Controller firmware: board id %s, protocol version %s.",
+                         status["firmware_board"], status["firmware_protocol_version"])
+        notice = check_firmware(status)
         if notice:
             on_issue(ISSUE_FIRMWARE, notice)
 
