@@ -292,8 +292,11 @@ class TestWaitInterrupted:
     def test_an_undisturbed_wait_runs_out(self, real_clock):
         control = RunControl()
         started = time.monotonic()
-        assert control.wait_interrupted(0.02) is False
-        assert time.monotonic() - started >= 0.015 - MONOTONIC_TICK
+        # Long enough that the floor stays above zero once a tick is allowed:
+        # Windows' is 15.6 ms, and a floor below zero passes a wait that
+        # returned at once.
+        assert control.wait_interrupted(0.05) is False
+        assert time.monotonic() - started >= 0.04 - MONOTONIC_TICK
 
     def test_a_resumed_run_no_longer_wakes_it(self, real_clock):
         control = RunControl()
