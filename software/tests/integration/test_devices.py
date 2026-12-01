@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 import fluidics.devices as devices_module
+from fluidics.control._def import CMD_SET, COMMAND_STATUS
 from fluidics.control.config import FlowSensorConfig, TemperatureControllerConfig
 from fluidics.control.controller import FluidControllerSimulation
 from fluidics.control.disc_pump import DiscPump
@@ -22,7 +23,7 @@ from fluidics.control.syringe_pump import SyringePumpSimulation
 from fluidics.control.temperature_controller import TCMControllerSimulation
 from fluidics.devices import (DeviceSet, build_devices, build_operations, build_worker,
                               draw_protection_available)
-from fluidics.errors import RunControl
+from fluidics.errors import DeviceError, RunControl
 from fluidics.merfish_operations import MERFISHOperations
 from fluidics.open_chamber_operations import OpenChamberOperations
 
@@ -59,10 +60,99 @@ class TestBuildDevicesSimulation:
         assert isinstance(devices.temperature_controller, TCMControllerSimulation)
         assert devices.temperature_controller.channels == 1
 
-    def test_no_issues_reported_on_a_clean_bringup(self, flow_cell_config, built):
+    @pytest.mark.parametrize("config_fixture", ["flow_cell_config", "open_chamber_config"])
+    def test_no_issues_reported_on_a_clean_bringup(self, config_fixture, request, built):
+        """Including the firmware the simulated controller reports: a build
+        either application can run on."""
         issues = RecordingIssues()
-        built(flow_cell_config, simulation=True, on_issue=issues)
+        built(request.getfixturevalue(config_fixture), simulation=True, on_issue=issues)
         assert issues.issues == []
+
+
+def recording_subclass(base, fail_close=False):
+    """`base`, remembering its last instance and counting its close()s."""
+    class Recording(base):
+        last = None
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            type(self).last = self
+            self.closes = 0
+
+        def close(self):
+            self.closes += 1
+            if fail_close:
+                raise IOError("close failed")
+
+    return Recording
+
+
+class TestFirmwareCheckAtBringUp:
+    def test_firmware_that_predates_identity_is_reported_and_the_rig_comes_up(
+            self, flow_cell_config, monkeypatch, built):
+        class Predating(FluidControllerSimulation):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.data.update(firmware_board=0, firmware_protocol_version=0)
+
+        monkeypatch.setattr(devices_module, "FluidControllerSimulation", Predating)
+        issues = RecordingIssues()
+        devices = built(flow_cell_config, simulation=True, on_issue=issues)
+        assert [kind for kind, _ in issues.issues] == ["firmware"]
+        assert isinstance(devices.selector_valves, SelectorValveSystem)
+
+    def test_another_protocol_version_stops_bringup_before_anything_else_is_asked(
+            self, flow_cell_config, monkeypatch):
+        class Mismatched(recording_subclass(FluidControllerSimulation)):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.data["firmware_protocol_version"] += 1
+
+        monkeypatch.setattr(devices_module, "FluidControllerSimulation", Mismatched)
+        with pytest.raises(DeviceError, match="protocol version"):
+            build_devices(flow_cell_config, simulation=True, instant=True)
+        controller = Mismatched.last
+        assert [sent[0] for sent in controller.sent] == [
+            CMD_SET.STOP_CLOSED_LOOP, CMD_SET.CLEAR]
+        assert controller.closes == 1
+
+    def test_a_build_that_refuses_the_disc_pump_stops_an_open_chamber_rig(
+            self, open_chamber_config, monkeypatch):
+        """The v4s build, whatever identity it reports -- one flashed before
+        the identity byte existed reports none. Its own answer to the pump's
+        initialization is what stops the launch: the pump is never powered,
+        and the controller bring-up opened is closed again."""
+        class Refusing(recording_subclass(FluidControllerSimulation)):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.data.update(firmware_board=0, firmware_protocol_version=0)
+
+            def send_command_blocking(self, command, *args, timeout=30):
+                status = super().send_command_blocking(command, *args, timeout=timeout)
+                if command == CMD_SET.INITIALIZE_DISC_PUMP:
+                    return COMMAND_STATUS.CMD_INVALID
+                return status
+
+        monkeypatch.setattr(devices_module, "FluidControllerSimulation", Refusing)
+        with pytest.raises(DeviceError, match="refused the disc pump"):
+            build_devices(open_chamber_config, simulation=True, instant=True,
+                          on_issue=RecordingIssues())
+        controller = Refusing.last
+        assert CMD_SET.SET_PUMP_PWR_OPEN_LOOP not in [sent[0] for sent in controller.sent]
+        assert controller.closes == 1
+
+    def test_only_a_real_rigs_bringup_logs_the_build(
+            self, flow_cell_config, monkeypatch, built, caplog):
+        """The simulated twin a run is priced on comes up through the same
+        code; its line would sit in the run log beside the real controller's
+        and, on a v4s rig, contradict it."""
+        caplog.set_level("INFO", logger="fluidics")
+        built(flow_cell_config, simulation=True)
+        assert "Controller firmware" not in caplog.text
+        monkeypatch.setattr(devices_module, "FluidController", FluidControllerSimulation)
+        monkeypatch.setattr(devices_module, "SyringePump", SyringePumpSimulation)
+        built(flow_cell_config, simulation=False)
+        assert caplog.text.count("Controller firmware") == 1
 
 
 class TestSurvivableFailures:
@@ -116,22 +206,6 @@ class TestSurvivableFailures:
             raise RuntimeError("current position is 3; expected 1")
 
         monkeypatch.setattr(devices_module, "SelectorValveSystem", explode)
-
-        def recording_subclass(base, fail_close=False):
-            class Recording(base):
-                last = None
-
-                def __init__(self, *args, **kwargs):
-                    super().__init__(*args, **kwargs)
-                    type(self).last = self
-                    self.closes = 0
-
-                def close(self):
-                    self.closes += 1
-                    if fail_close:
-                        raise IOError("close failed")
-
-            return Recording
 
         RecordingController = recording_subclass(FluidControllerSimulation)
         RecordingTCM = recording_subclass(TCMControllerSimulation,

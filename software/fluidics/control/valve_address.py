@@ -8,6 +8,7 @@ tests/unit/control/test_firmware_mirror.py checks them.
 """
 
 from ._def import CMD_SET, COMMAND_STATUS
+from .firmware import upload_advice
 from ..errors import DeviceError
 
 # Mirrors SELECTORVALVE_ADDRS (firmware/_defs.h): slot i's address when the
@@ -84,7 +85,7 @@ def readdress_valve(fc, from_addr, to_addr, ports, power_cycle):
         raise DeviceError(
             "The controller refused the re-address: it is busy, a running valve "
             f"already uses 0x{to_addr:02X}, or its firmware predates "
-            "SET_ROTARY_ADDRESS -- reflash with `pio run -t upload`.")
+            f"SET_ROTARY_ADDRESS -- reflash it: {upload_advice()}.")
     if status != COMMAND_STATUS.COMPLETED_WITHOUT_ERRORS:
         raise DeviceError(
             f"No valve answered at 0x{from_addr:02X} -- check its signal cable, "

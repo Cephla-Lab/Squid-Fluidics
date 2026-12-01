@@ -44,6 +44,38 @@ const uint8_t FLOW_SLOT_OFFSET[] = {23, 25, 15};
 // high byte of the same dead pressure field.
 const uint8_t VALVE_POS_OFFSET[] = {6, 7, 8, 9, 10, 17};
 
+// Firmware identity, one status byte in every packet, so the host can tell
+// what it is talking to: high nibble the board this build is for, low nibble
+// the protocol version. Firmware flashed before this existed sends 0 here --
+// the byte was reserved -- which the host reads as "predates identity".
+//
+// Bump PROTOCOL_VERSION with any change to the command set, a command's
+// payload or the status packet, once a build carrying the old value has been
+// flashed to a rig; the host refuses a version that is not its own. One
+// nibble each, so 1-15.
+#define IDENTITY_OFFSET 18
+#define PROTOCOL_VERSION 1
+
+enum BoardId_t {
+  BOARD_ID_V2_V3 = 1,   // the teensy41 target: V2 and V3 boards
+  BOARD_ID_V4S = 2      // the teensy41_v4s target: FLUIDICS V4 SIMPLE
+};
+
+// The board this build is for; BOARD_V4S is the teensy41_v4s target's flag.
+#ifdef BOARD_V4S
+#define BOARD_ID BOARD_ID_V4S
+#else
+#define BOARD_ID BOARD_ID_V2_V3
+#endif
+
+static_assert(PROTOCOL_VERSION >= 1 && PROTOCOL_VERSION <= 15
+              && BOARD_ID >= 1 && BOARD_ID <= 15,
+              "board id and protocol version ride one nibble each, and 0 means old firmware");
+
+inline uint8_t identity_byte(uint8_t board_id) {
+  return (uint8_t)((board_id << 4) | PROTOCOL_VERSION);
+}
+
 // The flow slot serving `bus`, or -1 if no slot does.
 inline int8_t flow_slot_for_bus(uint8_t bus) {
   for (uint8_t slot = 0; slot < FLOW_SLOTS; slot++) {

@@ -11,8 +11,9 @@ reference.
 module knowing about Qt: the GUI shows a QMessageBox naming the tab that will
 be missing, the CLI takes the default and prints. It is called only for
 what a bring-up survives by design -- a device left out (no temperature
-controller, no flow sensors) or a configured mode switched off because
-nothing would act on it (draw protection); anything else raises.
+controller, no flow sensors), a configured mode switched off because
+nothing would act on it (draw protection), or firmware that runs but should
+be reflashed; anything else raises.
 """
 
 import logging
@@ -21,6 +22,7 @@ from functools import partial
 from .control._def import CMD_SET
 from .control.controller import FluidController, FluidControllerSimulation
 from .control.disc_pump import DiscPump
+from .control.firmware import check_firmware
 from .control.flow_sensor import start_flow_sensors
 from .control.selector_valve import SelectorValveSystem
 from .control.syringe_pump import SyringePump, SyringePumpSimulation
@@ -37,6 +39,7 @@ from .open_chamber_operations import OpenChamberOperations
 ISSUE_TEMPERATURE_CONTROLLER = "temperature_controller"
 ISSUE_FLOW_SENSORS = "flow_sensors"
 ISSUE_DRAW_PROTECTION = "draw_protection"
+ISSUE_FIRMWARE = "firmware"
 
 
 _logger = logging.getLogger(__name__)
@@ -225,6 +228,18 @@ def build_devices(config, simulation=False, on_issue=None, run_control=None,
         # RheoLink protocol), so initializing one during that home would fail
         # it as "not responding".
         controller.clear()
+
+        # Judged before anything else is asked of it, off the packet clear()
+        # has just waited for (why: control/firmware.py).
+        status = controller.get_mcu_status()
+        if not simulation:
+            # Not for the simulated twin a run is priced on: its line would
+            # sit in the run log beside the real controller's.
+            _logger.info("Controller firmware: board id %s, protocol version %s.",
+                         status["firmware_board"], status["firmware_protocol_version"])
+        notice = check_firmware(status)
+        if notice:
+            on_issue(ISSUE_FIRMWARE, notice)
 
         try:
             flow_sensors = start_flow_sensors(controller, config, simulation)

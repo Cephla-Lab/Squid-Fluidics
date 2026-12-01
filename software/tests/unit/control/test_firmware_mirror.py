@@ -9,7 +9,7 @@ defines involved are flat integer literals) and compare.
 
 When one of these fails, the fix is never "edit the test": change both sides
 together, and remember the rig only picks up the firmware half after a
-reflash (`pio run -t upload`).
+reflash (`pio run -e <target> -t upload`).
 
 Deliberate asymmetries, so failures mean something:
 - CMD_SET and COMMAND_STATUS must match the firmware enums exactly, both
@@ -132,6 +132,8 @@ SCALAR_MIRRORS = [
     ("SLF3X_IPA", MCU_CONSTANTS.SLF3X_IPA, "SLF3X.h", "SLF3X_MEDIUM_IPA"),
     ("MEDIUM_WATER", MCU_CONSTANTS.MEDIUM_WATER, "SLF3X.h", "SLF3X_MEDIUM_WATER"),
     ("MEDIUM_IPA", MCU_CONSTANTS.MEDIUM_IPA, "SLF3X.h", "SLF3X_MEDIUM_IPA"),
+    ("PROTOCOL_VERSION", _def.PROTOCOL_VERSION, "bus_rules.h", "PROTOCOL_VERSION"),
+    ("IDENTITY_OFFSET", _def.IDENTITY_OFFSET, "bus_rules.h", "IDENTITY_OFFSET"),
 ]
 
 
@@ -180,3 +182,50 @@ class TestPacketAndAddressMirrors:
         from fluidics.control.flow_sensor import PACKET_SLOT_BY_INDEX
         firmware = parse_array("bus_rules.h", "FLOW_SLOT_BUS")
         assert {bus: slot for slot, bus in enumerate(firmware)} == PACKET_SLOT_BY_INDEX
+
+
+class TestIdentityMirrors:
+    """The boards the identity byte can name (bus_rules.h) against the host,
+    and the PlatformIO targets the host's reflash advice names. The byte's
+    offset and the protocol version are rows of SCALAR_MIRRORS."""
+
+    def test_board_ids_match_exactly(self):
+        firmware = parse_enum("bus_rules.h", "BoardId_t")
+        assert {name.removeprefix("BOARD_ID_"): value
+                for name, value in firmware.items()} == _members(_def.BOARD_ID)
+
+
+def _platformio():
+    import configparser
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.read(FIRMWARE / "platformio.ini")
+    return ini
+
+
+def _upload_targets():
+    """Board id -> the target firmware.py's advice names for it."""
+    from fluidics.control.firmware import BOARDS
+    return {board: target for board, (_, target) in BOARDS.items()}
+
+
+class TestUploadTargets:
+    def test_a_bare_upload_flashes_one_build(self):
+        """Why: firmware/platformio.ini, at default_envs."""
+        defaults = _platformio()["platformio"]["default_envs"].split(",")
+        assert [env.strip() for env in defaults] == ["teensy41"]
+
+    def test_every_board_has_a_target_and_every_teensy_target_a_board(self):
+        """A board the advice cannot name a command for, or a target no
+        board id stands for, is a build the host cannot tell apart."""
+        targets = _upload_targets()
+        assert set(targets) == set(_members(_def.BOARD_ID).values())
+        teensy_envs = {section.removeprefix("env:") for section in _platformio().sections()
+                       if section.startswith("env:") and section != "env:native"}
+        assert set(targets.values()) == teensy_envs
+
+    def test_only_the_v4s_target_builds_the_v4s_profile(self):
+        ini = _platformio()
+        flags = {board: ini.get(f"env:{target}", "build_flags", fallback="")
+                 for board, target in _upload_targets().items()}
+        assert "BOARD_V4S" in flags[_def.BOARD_ID.V4S]
+        assert "BOARD_V4S" not in flags[_def.BOARD_ID.V2_V3]

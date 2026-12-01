@@ -905,19 +905,21 @@ class TestBringupDialogs:
             gui.FluidicsControlGUI(None, is_simulation=True)
         assert dialogs and "free to rotate" in dialogs[0][1]
 
-    def test_inert_draw_protection_is_shown_under_the_flow_sensor_title(self, monkeypatch):
-        """The finding and the switch-off are bring-up's (fluidics.devices,
-        tested in test_devices); what is left to the window is the dialog,
-        titled like the tab it concerns. Called unbound: the method touches
-        only the hint table and a message box."""
-        from fluidics.devices import ISSUE_DRAW_PROTECTION
+    @pytest.mark.parametrize("kind,title", [
+        ("draw_protection", "Flow Sensor"),
+        ("firmware", "Controller Firmware"),
+    ])
+    def test_a_bringup_notice_is_shown_under_its_devices_title(self, monkeypatch, kind, title):
+        """The finding is bring-up's (fluidics.devices, tested in
+        test_devices); what is left to the window is the dialog, titled for
+        the device it concerns rather than the catch-all. Called unbound: the
+        method touches only the hint table and a message box."""
         shown = []
         monkeypatch.setattr(gui.QMessageBox, "warning",
                             lambda parent, title, text: shown.append((title, text)))
         stub = SimpleNamespace(_BRINGUP_HINTS=gui.FluidicsControlGUI._BRINGUP_HINTS)
-        gui.FluidicsControlGUI._report_bringup_issue(
-            stub, ISSUE_DRAW_PROTECTION, "Draw protection is configured for syringe_draw ...")
-        assert shown == [("Flow Sensor", "Draw protection is configured for syringe_draw ...")]
+        gui.FluidicsControlGUI._report_bringup_issue(stub, kind, "what bring-up found ...")
+        assert shown == [(title, "what bring-up found ...")]
 
 
 class TestReAnchoring:

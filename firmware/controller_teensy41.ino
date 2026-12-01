@@ -490,7 +490,9 @@ void sendStatusPacket() {
         byte 13-14  : pump power
         byte 15-16  : flow sensor slot 2 reading (bus 0 / Wire / J20)
         byte 17     : Selector valve 6 position
-        byte 18-22  : reserved, 0 (were SSCX pressure readings no build populated)
+        byte 18     : firmware identity: board (high nibble) and protocol
+                      version (low nibble), see bus_rules.h
+        byte 19-22  : reserved, 0 (were SSCX pressure readings no build populated)
         byte 23-24  : flow sensor slot 0 reading (bus 1 / Wire1)
         byte 25-26  : flow sensor slot 1 reading (bus 2 / Wire2)
                       INT16_MAX (32767) means no sensor or a failed read, and
@@ -506,6 +508,7 @@ void sendStatusPacket() {
   buffer_tx[2] = cmd_rxed;
   buffer_tx[3] = execution_status;
   buffer_tx[4] = state;
+  buffer_tx[IDENTITY_OFFSET] = identity_byte(BOARD_ID);
 
 #ifndef BOARD_V4S
   // v4s has no bubble sensors; their pins float, so byte 5 stays 0.
