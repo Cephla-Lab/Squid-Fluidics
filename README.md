@@ -6,7 +6,7 @@ Automated liquid handling system for microfluidics experiments. Supports MERFISH
 
 - **Microcontroller:** Teensy 4.1
 - **Syringe pump:** Tecan XCalibur (via serial)
-- **Selector valves:** RheoLink rotary valves (I2C, up to 5 cascaded)
+- **Selector valves:** RheoLink rotary valves (I2C, up to 6 cascaded)
 - **Disc pump:** TTP peristaltic pump (UART)
 - **Sensors:** SLF3X flow sensor (I2C), SSCX pressure sensors (SPI), OPX350 bubble detectors
 - **Solenoid valves:** NXP33996 driver (SPI)
