@@ -3,7 +3,7 @@ import pytest
 
 from fluidics.errors import AbortRequested
 
-from ..conftest import dispenses, moved_ul
+from ..conftest import dispenses, moved_ul, refuses_temperature_reads
 
 
 @pytest.fixture
@@ -146,10 +146,7 @@ class TestProcessSequence:
     def test_set_temperature_wait_false_reaches_the_step(self, oc_ops):
         """The row's `wait` has to arrive at the controller: a step that
         does not wait never looks at the temperature."""
-        def get_actual_temperature(channel):
-            raise AssertionError("waited for a step told not to")
-
-        oc_ops.tc.get_actual_temperature = get_actual_temperature
+        refuses_temperature_reads(oc_ops.tc)
         seq = {"type": "set_temperature", "temperature": 50, "wait": False}
         oc_ops.process_sequence(seq)
         assert oc_ops.tc.target_temperatures == [50, 50]

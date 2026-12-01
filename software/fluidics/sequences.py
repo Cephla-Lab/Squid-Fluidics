@@ -396,6 +396,13 @@ def is_included(seq: dict) -> bool:
         return True
 
 
+def waits_for_target(seq: dict) -> bool:
+    """A set_temperature step's `wait`, defaulting as the model does -- the
+    one reader the run and its estimate share, for dicts that never went
+    through the model."""
+    return seq.get("wait", SetTemperatureSequence.model_fields["wait"].default)
+
+
 def get_included_sequences(sequences: list[dict]) -> list[dict]:
     """Return only sequences where include is True."""
     return [seq for seq in sequences if is_included(seq)]
