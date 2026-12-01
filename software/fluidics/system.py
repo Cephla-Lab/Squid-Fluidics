@@ -4,7 +4,7 @@ once.
 
     with FluidicsSystem.build(config, simulation=True) as system:
         system.manual.open_port(3)
-        system.run(sequences, callbacks={"on_error": print})
+        system.run(sequences)      # reports on system.session.events
         system.wait()
 """
 
@@ -12,17 +12,21 @@ import logging
 
 from .devices import build_devices, build_operations
 from .manual_operations import ManualOperations
+from .reports import RunReports
 from .run_session import RunSession
+from .sequences import validate_sequences
 from .subscribers import Subscribers
-from .time_estimate import estimate_run_time
+from .time_estimate import plan_run
+from .usage import ReagentUsage
 
 _logger = logging.getLogger(__name__)
 
 
 class FluidicsSystem:
-    def __init__(self, config, devices):
+    def __init__(self, config, devices, report_dir=None):
         """Assemble the rig around a DeviceSet already brought up; build()
-        is the usual way, doing the bring-up too."""
+        is the usual way, doing the bring-up too. report_dir: where the
+        per-run reports go (None: beside the rolling log)."""
         self.devices = devices
         # Draw-protection notices from the operations (Flow Cell), for
         # whoever is watching -- the run log always is.
@@ -32,26 +36,49 @@ class FluidicsSystem:
                                            on_warning=self.warnings.notify)
         self.manual = ManualOperations(devices)
         self.session = RunSession(devices)
+        # Per-port reagent totals, reset at each run's start and logged at
+        # its end; the GUI's table and any future API read this one object.
+        self.usage = ReagentUsage(config, devices.syringe_pump,
+                                  devices.selector_valves, self.session.events)
+        # The written record of each run, one JSON per run_id beside the
+        # rolling log; built before any widget subscribes (RunSession.events
+        # states the order rule).
+        self.reports = RunReports(self.session.events, self.usage,
+                                  self.warnings, directory=report_dir)
 
     @classmethod
-    def build(cls, config, simulation=False, on_issue=None):
+    def build(cls, config, simulation=False, on_issue=None, report_dir=None):
         """Bring the rig up for `config` and assemble it. What build_devices
         reports through on_issue (a degraded bring-up) passes straight
         through; what it raises (no controller, no pump) raises."""
-        return cls(config, build_devices(config, simulation, on_issue=on_issue))
+        return cls(config, build_devices(config, simulation, on_issue=on_issue),
+                   report_dir=report_dir)
 
     # --- the one job ---
 
-    def estimate(self, sequences):
-        """(total_seconds, durations) for a run of `sequences` on this rig:
-        what a confirm dialog shows, ready to hand back to run() so the run
-        reports the same figures. See time_estimate.estimate_run_time."""
-        return estimate_run_time(self.devices.config, sequences)
+    def plan(self, sequences):
+        """The run plan for `sequences` on this rig (one PlanEntry per
+        repeat, each priced): what a confirm dialog shows, ready to hand to
+        run() so the dialog and the run cannot disagree."""
+        return plan_run(self.devices.config, sequences)
 
-    def run(self, sequences, callbacks=None, durations=None):
-        """Start a run of `sequences`; see RunSession.start. `durations`
-        from estimate() rides along so the run is not priced twice."""
-        self.session.start(sequences, self.operations, callbacks, durations)
+    def run(self, sequences, plan=None):
+        """Start a run of `sequences`; see RunSession.start. The run reports
+        through session.events; `plan` from plan() rides along so the run
+        is not priced twice, and is what gets checked when it is there --
+        it is what the session executes. Gated by validate_sequences,
+        which says who else checks and why.
+        """
+        if plan is None:
+            if not sequences:
+                raise ValueError("there is nothing to run")
+            validate_sequences(sequences, self.devices.config)
+            plan = self.plan(sequences)
+        else:
+            # A list, not a generator: validate_sequences walks it twice.
+            validate_sequences([entry.sequence for entry in plan],
+                               self.devices.config)
+        self.session.start(sequences, self.operations, plan=plan)
 
     def run_manual(self, verb, callbacks=None):
         """Start one manual verb; see RunSession.run_manual."""

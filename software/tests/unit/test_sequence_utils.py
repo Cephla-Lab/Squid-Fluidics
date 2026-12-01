@@ -15,9 +15,13 @@ class _StuckController:
         self.stabilization_timeout_seconds = stabilization_timeout_seconds
         self.target_temperatures = [0.0] * channels
         self.actual_temperatures = [0.0] * channels  # never matches a non-zero target
+        self.output_enabled = [False] * channels
 
     def set_target_temperature(self, channel, t):
         self.target_temperatures[channel - 1] = t
+
+    def set_output_enabled(self, channel, on):
+        self.output_enabled[channel - 1] = bool(on)
 
     def get_actual_temperature(self, channel):
         return self.actual_temperatures[channel - 1]
@@ -41,12 +45,14 @@ class TestSetTemperature:
         set_temperature(tc, 42.0, control)
         assert tc.target_temperatures == [42.0]
         assert tc.actual_temperatures == [42.0]
+        assert tc.output_enabled == [True]  # driving to a setpoint must turn the TEC on
 
     def test_two_channel_sets_both_channels(self, control):
         tc = TCMControllerSimulation(sn=None, channels=2)
         set_temperature(tc, 30.0, control)
         assert tc.target_temperatures == [30.0, 30.0]
         assert tc.actual_temperatures == [30.0, 30.0]
+        assert tc.output_enabled == [True, True]  # every channel's TEC output on
 
     def test_timeout_raises_operation_error(self, control):
         tc = _StuckController(channels=1, stabilization_timeout_seconds=5)
@@ -108,3 +114,26 @@ class TestSetTemperature:
         with pytest.raises(AbortRequested):
             set_temperature(tc, 50.0, control)
         assert tc.target_temperatures == [0.0]      # nothing written
+
+
+class TestSetTemperatureWithoutWaiting:
+    """wait=False: the step sets the rig going and the run moves on. The
+    controller here never converges, so a step that waited anyway would
+    raise "failed to stabilize"."""
+
+    def test_it_still_writes_the_target_and_turns_the_output_on(self, control):
+        tc = _StuckController(channels=2, stabilization_timeout_seconds=5)
+        set_temperature(tc, 50.0, control, wait=False)
+        assert tc.target_temperatures == [50.0, 50.0]
+        assert tc.output_enabled == [True, True]
+
+    def test_it_never_reads_the_temperature(self, control):
+        """Not one look: a unit that has stopped answering reads must not
+        fail a step that was told not to care where the temperature is."""
+        tc = _StuckController(channels=1, stabilization_timeout_seconds=5)
+
+        def get_actual_temperature(channel):
+            raise AssertionError("read the temperature of a step told not to wait")
+
+        tc.get_actual_temperature = get_actual_temperature
+        set_temperature(tc, 50.0, control, wait=False)

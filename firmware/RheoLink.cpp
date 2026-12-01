@@ -144,8 +144,13 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data, uint8_t max_
     return 22;
   }
   
-  // Retry loop for robust communication
-  do {
+  // Retry loop for robust communication: one attempt plus up to
+  // max_retries retries, then give up with the last error.
+  // The exit must not depend on the counter still advancing: it used to
+  // stop at the limit while the loop condition still held, so a bus that
+  // never answers (valve unpowered or unplugged) spun here forever, and
+  // loop() with it -- the MCU went silent and the host hung at bring-up.
+  while (true) {
     checksum = address_ << 1;
 
     w_->beginTransmission(address_);
@@ -161,21 +166,15 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data, uint8_t max_
     w_->beginTransmission(0);
     w_->endTransmission();
 
-    // If successful, break out of retry loop
-    if (err == 0) {
+    // Done on success, or once the retries are spent
+    if (err == 0 || retry_count >= max_retries) {
       break;
     }
 
-    // If we have retries left, wait and try again. The count goes up on
-    // every failed attempt: incremented only inside this if, it stopped at
-    // the limit while the while() stayed true, and a device that kept
-    // NACKing -- any valve, for the length of a move -- held the loop forever.
-    if (retry_count < max_retries) {
-      delay(RheoLink_RETRY_DELAY);
-    }
+    // Wait and try again
+    delay(RheoLink_RETRY_DELAY);
     retry_count++;
-
-  } while (retry_count <= max_retries);
+  }
   
   return err;
 }
@@ -223,25 +222,20 @@ uint8_t RheoLink::read_register(RheoLinkCommand_t target, uint8_t max_retries){
   uint8_t retry_count = 0;
   uint8_t bytes_received = 0;
 
-  do {
+  // Same bound as send_command(): the exit cannot depend on the counter
+  while (true) {
     // Request the data
     bytes_received = w_->requestFrom(address_, 3, true);
 
-    // If we got data, break out of retry loop
-    if(bytes_received > 0){
+    // Done on data, or once the retries are spent
+    if (bytes_received > 0 || retry_count >= max_retries) {
       break;
     }
 
-    // If we have retries left, wait and try again. The count goes up on
-    // every failed attempt: incremented only inside this if, it stopped at
-    // the limit while the while() stayed true, and a device that kept
-    // NACKing -- any valve, for the length of a move -- held the loop forever.
-    if (retry_count < max_retries) {
-      delay(RheoLink_RETRY_DELAY);
-    }
+    // Wait and try again
+    delay(RheoLink_RETRY_DELAY);
     retry_count++;
-
-  } while (retry_count <= max_retries);
+  }
 
   // If we didn't get any data after all retries, return an error
   if(bytes_received == 0){

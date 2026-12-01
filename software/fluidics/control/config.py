@@ -7,7 +7,9 @@ import os
 from typing import Dict, List, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+
+from ..files import atomic_write
 
 
 DEFAULT_CONFIG_PATHS = ("./config.yaml", "./config.json")
@@ -76,6 +78,31 @@ class SelectorValvesConfig(_StrictModel):
                 )
         return self
 
+    @model_validator(mode='after')
+    def _check_port_keys(self):
+        """The port dicts are keyed by one spelling: `port_<n>`, within the
+        cascade's reach.
+
+        These keys decide which ports the rig offers -- a tubing volume is
+        how the config says a port is plumbed -- and only this spelling is
+        ever read back. So a typo used to *remove* a port: `port_2s` left
+        port 2 with no volume, and the GUI, the editor and the pre-run
+        check all stopped offering it, with nothing pointing at the config
+        line. Say so at load instead.
+        """
+        reach = sum(self.number_of_ports[v] - 1 for v in self.valve_ids) + 1
+        allowed = {f"port_{port}" for port in range(1, reach + 1)}
+        for field_name in ('tubing_fluid_amount_ul', 'name_mapping'):
+            keys = getattr(self, field_name) or {}
+            unknown = sorted(set(keys) - allowed)
+            if unknown:
+                raise ValueError(
+                    f"{field_name} has keys that name no port on this "
+                    f"cascade: {', '.join(unknown)}. Ports are spelled "
+                    f"port_1..port_{reach}."
+                )
+        return self
+
 
 class ReagentSelectionConfig(_StrictModel):
     selector_valves: SelectorValvesConfig
@@ -133,6 +160,15 @@ class FluidicsConfig(_StrictModel):
     temperature_controller: Optional[TemperatureControllerConfig] = None
     flow_sensors: Optional[List[FlowSensorConfig]] = Field(default=None, min_length=1)
     application: Literal["Flow Cell", "Open Chamber"]
+
+    # The resolved file this config was loaded from (always the YAML, even
+    # when the operator pointed at a legacy JSON) -- what save_config writes
+    # back to. Stamped by load_config; None on a config built in memory.
+    _source_path: Optional[str] = PrivateAttr(default=None)
+
+    @property
+    def source_path(self):
+        return self._source_path
 
     @model_validator(mode='after')
     def _check_flow_sensors(self):
@@ -233,16 +269,149 @@ def convert_legacy_config(old: dict) -> dict:
     return new
 
 
+def port_key(port: int) -> str:
+    """The name_mapping key for fluidic port `port` -- the one spelling,
+    read by the valve system and written by the GUI's rename dialog."""
+    return f"port_{port}"
+
+
+def save_config(config: FluidicsConfig, config_path: str = None) -> str:
+    """Write `config` back to the file it was loaded from (or an explicit
+    `config_path`); returns the path written.
+
+    Round-tripped with ruamel.yaml so the file's own comments and layout
+    survive -- a per-rig config is hand-maintained, and renaming a port
+    must not cost the plumbing notes. The dump is exclude_unset: only what
+    the file provided or the operator assigned is written. Two consequences
+    for future editors: to persist a field the file never had, assign it --
+    in-place mutation of a defaulted value is silently not written; and
+    every assignment made to the config since load rides along with any
+    save, so keep runtime state off the config object.
+    """
+    import ruamel.yaml      # deferred: ~7 ms of import for a rare operation
+
+    if config_path is None:
+        config_path = config.source_path
+    if config_path is None:
+        raise ValueError("this config was not loaded from a file; "
+                         "pass config_path to save it")
+    values = config.model_dump(exclude_unset=True)
+    yaml_rt = ruamel.yaml.YAML()    # round-trip mode: keeps comments
+    yaml_rt.preserve_quotes = True
+    # Spell None as `null`, the way the configs write it -- ruamel's default
+    # is an empty scalar, which would restyle every explicit null on save.
+    yaml_rt.representer.add_representer(
+        type(None),
+        lambda representer, _: representer.represent_scalar(
+            'tag:yaml.org,2002:null', 'null'))
+    with open(config_path) as f:
+        document = yaml_rt.load(f)
+    _update_yaml_node(document, values)
+    with atomic_write(config_path) as f:
+        yaml_rt.dump(document, f)
+    return config_path
+
+
+def _update_yaml_node(node, values):
+    """Overwrite `node` (a ruamel mapping) with `values`, key by key,
+    recursing into mappings so keys keep the comments attached to them.
+    A value that did not change is left entirely alone -- the file's own
+    text (quoting included) is authoritative for what was not edited, so a
+    quoted `monitor: "off"` cannot come back as a bare YAML boolean."""
+    # A key gone from a dict-valued field leaves the file: this is how a
+    # cleared port name leaves name_mapping. (Model fields themselves cannot
+    # disappear -- extra="forbid" means an unknown file key never loads.)
+    for key in [k for k in node if k not in values]:
+        del node[key]
+    for key, value in values.items():
+        if key in node and isinstance(value, dict) and isinstance(node[key], dict):
+            _update_yaml_node(node[key], value)
+        elif key not in node or node[key] != value:
+            node[key] = _yaml_faithful(value)
+
+
+def _yaml_faithful(value):
+    """`value`, with any string plain YAML would reinterpret -- "off",
+    "yes", "3", "" -- wrapped so it is written quoted: an operator may name
+    a port anything, and the name must come back as the same string."""
+    if isinstance(value, str):
+        try:
+            reread = yaml.safe_load(value)
+        except yaml.YAMLError:
+            reread = None
+        if reread != value:
+            from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+            return DoubleQuotedScalarString(value)
+        return value
+    if isinstance(value, dict):
+        return {key: _yaml_faithful(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [_yaml_faithful(inner) for inner in value]
+    return value
+
+
+def port_range_note(ports) -> str:
+    """How the rig's ports are put to the operator, wherever they are
+    named -- the time-zero gate, the editor's live verdict, and the valve
+    system's own refusal at run time.
+
+    The ports need not be contiguous: a position nobody plumbed leaves a
+    gap, and the operator is told where the gaps are rather than a range
+    that would admit them.
+    """
+    ports = sorted(ports)
+    if not ports:
+        return "this configuration has no plumbed ports"
+    spans, start = [], ports[0]
+    for previous, port in zip(ports, ports[1:] + [None]):
+        if port != previous + 1:
+            spans.append(f"{start}..{previous}" if start != previous else f"{start}")
+            start = port
+    return "this configuration has ports " + ", ".join(spans)
+
+
 def available_port_count(config: FluidicsConfig) -> int:
-    """How many fluidic ports the configured cascade offers.
+    """How many positions the configured cascade can address.
 
     The last port of every valve except the final one routes to the next
     valve, so it is plumbing, not a reagent port. Written once here -- pure
     config arithmetic -- so SelectorValveSystem (with hardware attached) and
     the pre-run sequence check (without) cannot disagree about the range.
+
+    This is the hardware's reach, not the rig's reagent ports: the valves
+    are initialized with these counts. What is actually plumbed is
+    available_ports().
     """
     sv = config.reagent_selection.selector_valves
     return sum(sv.number_of_ports[v] - 1 for v in sv.valve_ids) + 1
+
+
+def available_ports(config: FluidicsConfig) -> tuple:
+    """The ports this rig offers, in order -- the ones with a tubing
+    volume measured for them.
+
+    A port is plumbed or it is not, and the tubing volume is how the
+    config says which: every draw through a port needs it, and Priming
+    already skipped ports without one. A position the cascade can address
+    but nobody has connected a line to is not a port the operator should
+    be offered, nor one a sequence file may name -- it would open a valve
+    onto nothing and draw air.
+
+    Asked the other way round -- which of the reachable ports has an
+    entry, rather than which entries look like ports -- because only
+    `port_key`'s spelling is ever read back: `get_tubing_fluid_amount_to_port`
+    looks up `port_1` and gets None for anything else. Parsing the keys
+    instead would offer a port whose volume then reads as missing, and let
+    `port_01` and `port_1` name the same one twice.
+
+    A volume of zero is no line either, and is skipped: Priming and Clean
+    Up have always read it that way, and one rule for "is plumbed" beats a
+    port that the GUI offers, validation passes, and priming then silently
+    steps over.
+    """
+    entries = config.reagent_selection.selector_valves.tubing_fluid_amount_ul
+    return tuple(port for port in range(1, available_port_count(config) + 1)
+                 if entries.get(port_key(port)))
 
 
 # --- Config Loading ---
@@ -261,11 +430,14 @@ def load_config(config_path: str) -> FluidicsConfig:
             with open(config_path) as f:
                 old_data = json.load(f)
             new_data = convert_legacy_config(old_data)
-            with open(yaml_path, 'w') as f:
+            with atomic_write(yaml_path) as f:
                 yaml.dump(new_data, f, default_flow_style=False, sort_keys=False)
             config_path = yaml_path
 
     with open(config_path) as f:
         data = yaml.safe_load(f)
 
-    return FluidicsConfig(**data)
+    config = FluidicsConfig(**data)
+    # The resolved YAML, absolute: what save_config writes back to.
+    config._source_path = os.path.abspath(config_path)
+    return config
