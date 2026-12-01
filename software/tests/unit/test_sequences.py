@@ -9,6 +9,8 @@ from fluidics.sequences import (
     SEQUENCE_TYPE_LABELS,
     SequenceListAdapter,
     check_ports_against_config,
+    check_types_against_application,
+    sequence_type_problem,
     load_sequences,
     save_sequences_yaml,
     get_included_sequences,
@@ -38,6 +40,20 @@ class TestSequenceModels:
             SequenceListAdapter.validate_python([
                 {"type": "set_temperature", "temperature": 37, "fluidic_port": 1}
             ])
+
+    def test_set_temperature_waits_unless_told_otherwise(self):
+        """Every sequence file written before `wait` existed must keep
+        holding the run until the temperature is reached."""
+        seq = SequenceListAdapter.validate_python([
+            {"type": "set_temperature", "temperature": 37.5}
+        ])
+        assert seq[0].wait is True
+
+    def test_set_temperature_can_be_told_not_to_wait(self):
+        seq = SequenceListAdapter.validate_python([
+            {"type": "set_temperature", "temperature": 37.5, "wait": False}
+        ])
+        assert seq[0].wait is False
 
     def test_unknown_type_rejected(self):
         with pytest.raises(ValidationError):
@@ -151,6 +167,14 @@ class TestSaveSequences:
         assert loaded[1]["type"] == "set_temperature"
         assert loaded[1]["temperature"] == 37
 
+    def test_wait_false_survives_a_save(self, tmp_path):
+        path = str(tmp_path / "out.yaml")
+        save_sequences_yaml(
+            [{"type": "set_temperature", "temperature": 25, "wait": False}], path)
+        with open(path) as f:
+            saved = yaml.safe_load(f)["sequences"]
+        assert saved == [{"type": "set_temperature", "temperature": 25.0, "wait": False}]
+
     def test_defaults_excluded(self, tmp_path):
         original = [
             {"type": "flow_reagent", "fluidic_port": 1, "flow_rate": 1000, "volume": 500}
@@ -163,6 +187,26 @@ class TestSaveSequences:
         assert "repeat" not in seq
         assert "include" not in seq
         assert "incubation_time" not in seq
+
+    def test_a_save_that_dies_midway_leaves_the_old_file_whole(
+            self, tmp_path, monkeypatch):
+        """The operator's sequence file must survive a dump that fails."""
+        original = [{"type": "flow_reagent", "fluidic_port": 1,
+                     "flow_rate": 1000, "volume": 500}]
+        path = str(tmp_path / "out.yaml")
+        save_sequences_yaml(original, path)
+        before = open(path).read()
+
+        def dies_midway(data, stream, **kwargs):
+            stream.write("sequences: half a")
+            raise OSError("disk full")
+
+        monkeypatch.setattr("fluidics.sequences.yaml.safe_dump", dies_midway)
+        with pytest.raises(OSError, match="disk full"):
+            save_sequences_yaml(original, path)
+        assert open(path).read() == before
+        assert [p.name for p in tmp_path.iterdir()] == ["out.yaml"], \
+            "no temp wreckage"
 
 
 class TestSequenceUtilities:
@@ -256,3 +300,54 @@ class TestCheckPortsAgainstConfig:
         message = str(excinfo.value)
         assert "fluidic_port=30" in message
         assert "fill_tubing_with=31" in message
+
+
+class TestCheckTypesAgainstApplication:
+    """The types a rig offers live in the config's application; the union
+    admits them all, so this gate runs at time zero."""
+
+    def test_the_applications_own_types_pass(self, flow_cell_config):
+        check_types_against_application(
+            [{"type": "flow_reagent", "fluidic_port": 1, "flow_rate": 500,
+              "volume": 100},
+             {"type": "set_temperature", "temperature": 37}], flow_cell_config)
+
+    def test_a_wrong_application_type_is_named_at_time_zero(self, flow_cell_config):
+        with pytest.raises(ValueError) as caught:
+            check_types_against_application(
+                [{"type": "flow_reagent", "fluidic_port": 1, "flow_rate": 500,
+                  "volume": 100},
+                 {"type": "add_reagent", "fluidic_port": 2, "flow_rate": 500,
+                  "volume": 100, "name": "stain"}], flow_cell_config)
+        message = str(caught.value)
+        assert "sequence 1 (stain)" in message
+        assert "add_reagent" in message and "Flow Cell" in message
+
+    def test_the_per_sequence_verdict_serves_the_live_paint(self, flow_cell_config):
+        ok = {"type": "priming", "fluidic_port": 1, "flow_rate": 500,
+              "volume": 100}
+        assert sequence_type_problem(ok, flow_cell_config.application) is None
+        wrong = sequence_type_problem({"type": "wash_constant_flow"},
+                                      flow_cell_config.application)
+        assert "not a Flow Cell sequence type" in wrong
+        assert "flow_reagent" in wrong, "the message should say what is offered"
+
+
+class TestRoundLabel:
+    def test_round_label_is_accepted_and_survives_a_round_trip(self, tmp_path):
+        rows = [
+            {"type": "flow_reagent", "round": "R01", "fluidic_port": 1, "flow_rate": 500, "volume": 500},
+            {"type": "priming", "round": "setup", "fluidic_port": 2, "flow_rate": 500, "volume": 500},
+        ]
+        validated = SequenceListAdapter.validate_python(rows)
+        assert validated[0].round == "R01" and validated[1].round == "setup"
+        path = str(tmp_path / "p.yaml")
+        save_sequences_yaml(rows, path)
+        again = load_sequences(path)
+        assert again[0]["round"] == "R01" and again[1]["round"] == "setup"
+
+    def test_round_is_optional_and_defaults_to_none(self):
+        row = SequenceListAdapter.validate_python(
+            [{"type": "flow_reagent", "fluidic_port": 1, "flow_rate": 500, "volume": 500}]
+        )[0]
+        assert row.round is None

@@ -12,10 +12,12 @@ import time
 
 import pytest
 
+from fluidics.control.config import FlowSensorConfig
 from fluidics.control.controller import FluidControllerSimulation
 from fluidics.time_estimate import (SET_TEMPERATURE_SECONDS, VALVE_MOVE_SECONDS,
-                                    _op_seconds, estimate_run_time)
+                                    _op_seconds, estimate_run_time, plan_run)
 
+from ..conftest import hears
 from ..unit.control.pump_helpers import sim_pump
 from .conftest import FLOW_CELL_STEP
 
@@ -58,6 +60,13 @@ class TestTheEstimate:
         seconds, durations = estimate_run_time(
             flow_cell_config, [{"type": "set_temperature", "temperature": 37}])
         assert (seconds, durations) == (SET_TEMPERATURE_SECONDS, [SET_TEMPERATURE_SECONDS])
+
+    def test_set_temperature_that_does_not_wait_costs_nothing(self, flow_cell_config):
+        """The constant stands for the wait; a step told not to wait has none."""
+        seconds, durations = estimate_run_time(
+            flow_cell_config,
+            [{"type": "set_temperature", "temperature": 37, "wait": False}])
+        assert (seconds, durations) == (0, [0])
 
     def test_the_dumps_the_operations_insert_are_counted(self, open_chamber_config):
         """add_reagent dumps the syringe before drawing; a naive
@@ -125,35 +134,66 @@ class TestTheReplayIsSafe:
         with caplog.at_level(logging.WARNING, logger="fluidics"):
             seconds, durations = estimate_run_time(flow_cell_config, [bad, FLOW_CELL_STEP])
         assert len(durations) == 2 and seconds > 0
-        assert "Could not estimate" in caplog.text
+        assert "Could not price the run" in caplog.text
+
+    def test_the_replay_builds_no_flow_sensors(self, flow_cell_config, caplog):
+        """An estimate is the pump's time; a sensor adds nothing to it, and a
+        simulated one starts a publish thread only to be closed. The replay
+        prices a rig without them, whatever the config says. Checked through
+        the sensor's own bring-up log line: a sensor that raised instead
+        would be a survivable failure to build_devices, and the estimate would
+        carry on -- so a raise here proves nothing."""
+        assert flow_cell_config.flow_sensors, "the fixture is meant to configure one"
+        with caplog.at_level(logging.INFO, logger="fluidics"):
+            seconds, _ = estimate_run_time(flow_cell_config, [FLOW_CELL_STEP])
+        assert seconds > 0
+        assert "Simulated flow sensor" not in caplog.text
+
+    def test_a_bring_up_finding_is_not_repeated_by_every_plan(self, open_chamber_config,
+                                                              caplog):
+        """Bring-up switches off a draw-protection mode nothing will act on and
+        says so once (test_devices). The replay rebuilds from the same config,
+        which still asks for the mode; it must not find it again at every
+        plan, or a GUI run would log the finding twice at each start."""
+        open_chamber_config.flow_sensors = [
+            FlowSensorConfig(index=1, name="syringe_draw", monitor="stop")]
+        step = {"type": "add_reagent", "fluidic_port": 1, "flow_rate": 500, "volume": 100}
+        with caplog.at_level(logging.WARNING, logger="fluidics"):
+            estimate_run_time(open_chamber_config, [step])
+            estimate_run_time(open_chamber_config, [step])
+        assert "Draw protection is configured" not in caplog.text
 
 
-class TestTheRunCarriesTheEstimate:
-    def test_the_figures_the_gui_hears_are_the_ones_it_handed_in(
+class TestTheRunCarriesThePlan:
+    def test_the_plan_the_gui_hears_is_the_one_it_handed_in(
             self, flow_cell_config, instant_devices):
-        """The GUI prices its confirm dialog and hands the same figures to
-        the run; the worker relays them verbatim."""
-        from fluidics.devices import build_operations, build_worker
-        devices = instant_devices(flow_cell_config)
-        _, durations = estimate_run_time(flow_cell_config, [FLOW_CELL_STEP])
-        heard = []
-        build_worker(devices, build_operations(flow_cell_config, devices),
-                     [FLOW_CELL_STEP], callbacks={"on_estimate": heard.append},
-                     durations=durations)
-        assert heard == [durations]
-
-    def test_a_run_started_without_figures_estimates_its_own(
-            self, flow_cell_config, instant_devices):
-        """The session is the one place every run passes through: a caller
-        with no estimate in hand (the CLI) still gets the replayed figures,
-        not zeros."""
+        """The GUI prices its confirm dialog with the plan and hands the
+        same object to the run; RunStarted brings it back verbatim."""
         from fluidics.devices import build_operations
+        from fluidics.events import RunStarted
         from fluidics.run_session import RunSession
         devices = instant_devices(flow_cell_config)
         session = RunSession(devices)
-        _, durations = estimate_run_time(flow_cell_config, [FLOW_CELL_STEP])
-        heard = []
-        session.start([FLOW_CELL_STEP], build_operations(flow_cell_config, devices),
-                      callbacks={"on_estimate": heard.append})
+        plan = plan_run(flow_cell_config, [FLOW_CELL_STEP])
+        heard = hears(session.events, RunStarted, key=lambda event: event.plan)
+        session.start([FLOW_CELL_STEP],
+                      build_operations(flow_cell_config, devices), plan=plan)
         assert session.wait()
-        assert heard == [durations]
+        assert heard == [plan]
+
+    def test_a_run_started_without_a_plan_builds_its_own(
+            self, flow_cell_config, instant_devices):
+        """The session is the one place every run passes through: a caller
+        with no plan in hand (the CLI) still gets the replayed figures,
+        not zeros."""
+        from fluidics.devices import build_operations
+        from fluidics.events import RunStarted
+        from fluidics.run_session import RunSession
+        devices = instant_devices(flow_cell_config)
+        session = RunSession(devices)
+        expected = plan_run(flow_cell_config, [FLOW_CELL_STEP])
+        heard = hears(session.events, RunStarted, key=lambda event: event.plan)
+        session.start([FLOW_CELL_STEP],
+                      build_operations(flow_cell_config, devices))
+        assert session.wait()
+        assert heard == [expected]

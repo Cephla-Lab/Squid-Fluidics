@@ -1,8 +1,9 @@
 # tests/unit/test_gui_helpers.py
 """Tests for pure helpers in gui.py.
 
-Importing gui pulls in PyQt5, which is fine without a display as long as no
-QApplication is constructed. The widgets themselves have no test harness; only
+Importing gui pulls in Qt (through qtpy), which is fine without a display as
+long as no QApplication is constructed. The widgets themselves have no test
+harness; only
 module-level pure functions are covered here.
 """
 
@@ -15,6 +16,8 @@ import pytest
 import shutil
 
 import gui
+import fluidics.qt.manual_control as manual_control
+from qtpy.QtWidgets import QDialog
 
 
 def _bind(name, stub, cls=None):
@@ -22,6 +25,7 @@ def _bind(name, stub, cls=None):
     cls = cls or gui.SequencesWidget
     return lambda *args: getattr(cls, name)(stub, *args)
 from fluidics.flow_monitor import FlowFault
+from fluidics.events import RunEnded, SequenceCompleted, SequenceStarted
 from fluidics.run_session import SessionSnapshot
 from fluidics.subscribers import Subscribers
 
@@ -72,6 +76,7 @@ class FakeSession:
         self.elapsed_seconds = elapsed_seconds
         self.calls = []
         self.state = Subscribers("fake session state")
+        self.events = Subscribers("fake run events")
 
     def snapshot(self):
         # The real namedtuple, keyword-constructed: a renamed or added
@@ -138,69 +143,32 @@ class TestSafeFilenamePart:
         assert gui._safe_filename_part("waste line") == "waste_line"
 
 
-class TestHighlightFollowsCheckedRows:
-    """The worker runs only the checked sequences, so the index it reports is a
-    position in that filtered list -- not a tree row. With a non-contiguous
-    selection, highlighting the raw index lights up the wrong sequence.
+from ..worker_helpers import plan_for
 
-    _handle_progress must translate through the rows snapshotted at run start.
-    Called unbound against a stub, since constructing SequencesWidget needs a
-    QApplication.
-    """
 
-    class Label:
-        def setText(self, text):
-            pass
+def plan_of(durations, rows=None):
+    """A plan stub for display tests: one empty-sequence entry per figure;
+    rows are tree rows (the widget relabels plans at run start)."""
+    return plan_for([{"type": "flow_reagent"}] * len(durations),
+                    seconds=list(durations), rows=rows)
 
-    class Stub:
-        def __init__(self, running_rows):
-            self._running_rows = running_rows
-            self.total_sequences = len(running_rows)
-            self.sequenceLabel = TestHighlightFollowsCheckedRows.Label()
-            self.highlighted = []
 
-        def highlightRow(self, row):
-            self.highlighted.append(row)
+class TestHighlightFollowsThePlan:
+    """The plan's rows are relabeled to tree rows at run start, so a sparse
+    selection highlights the row the operator sees -- not the position in
+    the filtered list. Called unbound against a stub."""
 
     def test_a_sparse_selection_lights_each_checked_row_in_turn(self):
-        stub = self.Stub(running_rows=[0, 2, 4])
-        for index in range(3):
-            gui.SequencesWidget._handle_progress(stub, index, index + 1, "Started")
+        stub = SimpleNamespace(
+            _plan=plan_of([1.0, 1.0, 1.0], rows=[0, 2, 4]),
+            sequenceLabel=SimpleNamespace(setText=lambda t: None),
+            highlighted=[],
+        )
+        stub.highlightRow = stub.highlighted.append
+        for position in range(3):
+            gui.SequencesWidget._handle_run_event(
+                stub, SequenceStarted("run-1", position))
         assert stub.highlighted == [0, 2, 4]
-
-    def test_an_out_of_range_index_clears_the_highlight(self):
-        # Defensive: an index past the snapshot can only come from a worker
-        # bug; better no highlight than a wrong one. (A tree that shrank
-        # mid-run is caught separately, by highlightRow's own bounds check.)
-        stub = self.Stub(running_rows=[0])
-        gui.SequencesWidget._handle_progress(stub, 5, 6, "Started")
-        assert stub.highlighted == [None]
-
-    def test_a_negative_index_clears_the_highlight_too(self):
-        # Python indexing would wrap -1 to the last checked row -- the guard
-        # must treat it like any other impossible index.
-        stub = self.Stub(running_rows=[0, 2])
-        gui.SequencesWidget._handle_progress(stub, -1, 0, "Started")
-        assert stub.highlighted == [None]
-
-
-class TestIncludedRows:
-    """_includedRows is both the filter getSequences(selected_only=True)
-    applies and the snapshot _handle_progress translates through, so it must
-    list the included model rows in order.
-    """
-
-    def test_returns_included_rows_in_model_order(self):
-        stub = SimpleNamespace(_sequences=[
-            {"include": True}, {"include": False}, {"include": True},
-            {}, {"include": False}],
-            _isIncluded=gui.SequencesWidget._isIncluded)
-        assert gui.SequencesWidget._includedRows(stub) == [0, 2, 3]
-
-    def test_nothing_included_gives_no_rows(self):
-        stub = SimpleNamespace(_sequences=[{"include": False}, {"include": False}],
-                               _isIncluded=gui.SequencesWidget._isIncluded)
-        assert gui.SequencesWidget._includedRows(stub) == []
 
 
 class TestRecordingSaveDialog:
@@ -215,12 +183,16 @@ class TestRecordingSaveDialog:
             self.record_btn = Button("Start Recording")
             self.file = None
             self.writer = None
+            self._flushed_at = 0.0
 
         def _record_filename(self):
             return "flow_test_20260819_000000.csv"
 
         def _record_header(self):
             return ["Time", "Flow Rate (uL/min)"]
+
+        def _write_row(self, row):
+            return gui.TimeSeriesPlotWidget._write_row(self, row)
 
         def close_recording(self):
             return gui.TimeSeriesPlotWidget.close_recording(self)
@@ -303,56 +275,6 @@ class TestRecordingSaveDialog:
         assert stub.record_btn.text() == "Start Recording"
 
 
-class TestDrawProtectionUnavailable:
-    """Only MERFISHOperations arms the sensors, so on any other application a
-    configured warn/stop mode is inert. Silence there would leave the operator
-    believing a draw is protected when nothing is watching it.
-
-    Called unbound against a stub, since the method touches only self.flowSensors
-    and a message box -- constructing a QMainWindow needs a QApplication.
-    """
-
-    class Stub:
-        def __init__(self, sensors):
-            self.flowSensors = sensors
-
-    class Sensor:
-        def __init__(self, name, monitor):
-            self.name = name
-            self.monitor = monitor
-
-    @pytest.fixture
-    def shown(self, monkeypatch):
-        messages = []
-        monkeypatch.setattr(gui.QMessageBox, "warning",
-                            lambda parent, title, text: messages.append(text))
-        return messages
-
-    def _run(self, sensors, draw_protection):
-        stub = self.Stub(sensors)
-        gui.FluidicsControlGUI._warn_if_draw_protection_unavailable(
-            stub, draw_protection)
-        return stub
-
-    def test_a_configured_mode_is_reported(self, shown):
-        self._run([self.Sensor("syringe_draw", "stop")], draw_protection=False)
-        assert len(shown) == 1
-        assert "syringe_draw" in shown[0]
-
-    def test_the_mode_is_forced_off_so_the_gui_cannot_show_it_as_active(self, shown):
-        stub = self._run([self.Sensor("s", "stop")], draw_protection=False)
-        assert stub.flowSensors[0].monitor == "off"
-
-    def test_sensors_already_off_are_not_reported(self, shown):
-        self._run([self.Sensor("s", "off")], draw_protection=False)
-        assert shown == []
-
-    def test_nothing_is_reported_when_protection_is_available(self, shown):
-        stub = self._run([self.Sensor("s", "stop")], draw_protection=True)
-        assert shown == []
-        assert stub.flowSensors[0].monitor == "stop"
-
-
 class RecordingWriter:
     """A csv.writer stand-in. Shared with test_gui_flow_widget."""
 
@@ -361,6 +283,14 @@ class RecordingWriter:
 
     def writerow(self, row):
         self.rows.append(list(row))
+
+
+def deliver_posted_events():
+    """Run what _post_event queued. The sensor widgets marshal readings and
+    faults to the Qt thread the same way the rest of fluidics.qt does, so a
+    test publishing on the caller's thread must let the queue drain before
+    asserting -- which is also how the reading arrives in production."""
+    gui.QApplication.sendPostedEvents(None, gui.WorkerEvent.EVENT_TYPE)
 
 
 def make_flow_fault():
@@ -382,13 +312,17 @@ class TestFlowRecordingRows:
     """
 
     def stub(self, writer="unset"):
-        return SimpleNamespace(
+        stub = SimpleNamespace(
             writer=RecordingWriter() if writer == "unset" else writer,
             # Park the throttle so _on_reading returns right after the CSV
             # write instead of running the plot path, which needs widgets.
             last_update=float("inf"),
             query_interval=1,
+            file=None,              # nothing to flush; the writer records
+            _flushed_at=0.0,
         )
+        stub._write_row = lambda row: gui.TimeSeriesPlotWidget._write_row(stub, row)
+        return stub
 
     def test_every_row_matches_the_header_width(self):
         stub = self.stub()
@@ -397,6 +331,30 @@ class TestFlowRecordingRows:
         header = gui.FlowSensorWidget._record_header(stub)
         assert header == ["Time", "Flow Rate (uL/min)", "Fault"]
         assert all(len(row) == len(header) for row in stub.writer.rows)
+
+    def test_rows_are_flushed_on_a_cadence_not_per_row(self, tmp_path,
+                                                        monkeypatch):
+        """A flow sensor writes ~17 rows a second; flushing each one is a
+        syscall per sample on the reader's thread. What a crash costs is
+        bounded by the interval instead -- the same bound the long-format
+        recorder keeps."""
+        import csv
+        import fluidics.qt.sensor_plots as sensor_plots
+        clock = iter([1000.0, 1000.5, 1002.0])
+        monkeypatch.setattr(sensor_plots.time, "monotonic", lambda: next(clock))
+        path = tmp_path / "rec.csv"
+        stub = self.stub(writer=None)
+        stub.file = open(path, "w", newline="", encoding="utf-8")
+        stub.writer = csv.writer(stub.file)
+        try:
+            stub._write_row(["a"])                  # 1000.0: due, flushes
+            assert path.read_text().splitlines() == ["a"]
+            stub._write_row(["b"])                  # 1000.5: too soon
+            assert path.read_text().splitlines() == ["a"], "flushed per row"
+            stub._write_row(["c"])                  # 1002.0: due again
+            assert path.read_text().splitlines() == ["a", "b", "c"]
+        finally:
+            stub.file.close()
 
     def test_a_reading_row_leaves_the_fault_field_empty(self):
         stub = self.stub()
@@ -439,53 +397,63 @@ class TestAbortSequences:
         assert stub.session.calls == []
 
 
-class TestRunFinished:
-    """The session's state change resets the display; the worker's callbacks
-    only report. Driven here in the order the events are posted: the job
-    ends (state None), any early-end report, then on_finished. Called
-    unbound against stubs."""
+class TestRunEnded:
+    """RunEnded reports; the session's state change resets the display.
+    Driven here in the order the events are posted: RunEnded lands inside
+    the end's transition, before state(None) -- the dialog shows over the
+    run display as it stood, then the reset follows. Called unbound
+    against stubs."""
 
-    def _finishing(self, monkeypatch):
+    def _ending(self, monkeypatch):
         order = []
         monkeypatch.setattr(gui.QMessageBox, "information",
                             lambda *args: order.append(("info", args[1])))
         monkeypatch.setattr(gui.QMessageBox, "critical",
                             lambda *args: order.append(("error", args[1])))
         stub = Quiet()
-        stub._ended_early = False
+        stub.session = FakeSession()     # idle: the reset is current, not stale
         stub._renderRunControls = lambda: order.append("render")
         return stub, order
 
-    def test_a_completed_run_redraws_the_controls_then_says_finished(self, monkeypatch):
-        stub, order = self._finishing(monkeypatch)
-        gui.SequencesWidget._handle_state(stub, None)
-        gui.SequencesWidget._handle_finished(stub)
-        assert order == ["render", ("info", "Finished")]
+    def test_a_completed_run_says_finished_then_the_reset_redraws(self, monkeypatch):
+        stub, order = self._ending(monkeypatch)
+        gui.SequencesWidget._reportRunEnded(
+            stub, RunEnded("run-1", "finished", None, 5.0, None))
+        gui.SequencesWidget._handle_state(stub)
+        assert order == [("info", "Finished"), "render"]
 
-    def test_a_stopped_run_says_stopped_once_not_finished(self, monkeypatch):
+    def test_a_stopped_run_says_stopped_not_finished(self, monkeypatch):
         """The operator pressed Abort: one dialog saying so, not an Error
         followed by a Finished."""
-        stub, order = self._finishing(monkeypatch)
-        gui.SequencesWidget._handle_state(stub, None)
-        gui.SequencesWidget._handle_stopped(stub)
-        gui.SequencesWidget._handle_finished(stub)
-        assert order == ["render", ("info", "Stopped")]
+        stub, order = self._ending(monkeypatch)
+        offered = []
+        stub._offerResume = offered.append
+        stub._plan = plan_of([1.0])
+        gui.SequencesWidget._reportRunEnded(
+            stub, RunEnded("run-1", "stopped", None, 5.0, position=0))
+        gui.SequencesWidget._handle_state(stub)
+        assert order == [("info", "Stopped"), "render"]
+        assert offered == [0], "the resume offer must follow the dialog"
 
     def test_a_failed_run_says_why_once(self, monkeypatch):
-        stub, order = self._finishing(monkeypatch)
-        gui.SequencesWidget._handle_state(stub, None)
-        gui.SequencesWidget._handle_error(stub, "pump fault")
-        gui.SequencesWidget._handle_finished(stub)
-        assert order == ["render", ("error", "Error")]
+        stub, order = self._ending(monkeypatch)
+        stub._offerResume = lambda position: None
+        stub._plan = plan_of([1.0])
+        gui.SequencesWidget._reportRunEnded(
+            stub, RunEnded("run-1", "failed", "pump fault", 5.0, position=0))
+        gui.SequencesWidget._handle_state(stub)
+        assert order == [("error", "Error"), "render"]
 
     def test_a_jobs_start_resets_nothing(self):
-        """Only the end of a job clears the display: a kind announcement
-        must not stop the clock the button handler just started."""
+        """Only the end of a job clears the display: a state change with
+        the rig busy must not stop the clock the button handler just
+        started."""
         stopped = []
         stub = Quiet()
         stub.timer = SimpleNamespace(stop=lambda: stopped.append(True))
-        gui.SequencesWidget._handle_state(stub, "run")
-        gui.SequencesWidget._handle_state(stub, "manual")
+        for kind in ("run", "manual"):
+            stub.session = FakeSession(kind=kind)
+            gui.SequencesWidget._handle_state(stub)
         assert stopped == []
 
     def test_a_manual_jobs_start_deadens_this_tabs_controls(self):
@@ -493,7 +461,7 @@ class TestRunFinished:
         deaden Run here without the main window's tab guard helping."""
         stub = run_widget()
         stub.session.kind = "manual"
-        gui.SequencesWidget._handle_state(stub, "manual")
+        gui.SequencesWidget._handle_state(stub)
         assert stub.runButton.enabled is False
         assert stub.moveUpButton.enabled is False
 
@@ -520,9 +488,11 @@ def run_widget(paused=False, at_rest=False, total_time=100, elapsed=0):
     # them on the stub too.
     for name in ("_showTimeRemaining", "_renderRunControls"):
         stub.__dict__[name] = _bind(name, stub)
-    # A static method needs no stub of its own; a valid list blocks nothing.
+    # A static method needs no stub of its own; a valid list blocks nothing;
+    # the usage table has its own tests.
     stub.__dict__["_pauseSuffix"] = gui.SequencesWidget._pauseSuffix
     stub.__dict__["_blockingError"] = lambda: None
+    stub.__dict__["_renderUsage"] = lambda: None
     return stub
 
 
@@ -639,7 +609,7 @@ class TestPauseControls:
         stub.abortButton = Button()
         stub._renderRunControls = _bind("_renderRunControls", stub)
         stub._blockingError = lambda: None
-        gui.SequencesWidget._handle_state(stub, None)
+        gui.SequencesWidget._handle_state(stub)
         assert stub.pauseButton.text() == "Pause"
         assert stub.pauseButton.enabled is False
         assert stub.runButton.enabled is True
@@ -663,7 +633,7 @@ class TestManualControl:
         stub = SimpleNamespace(
             manual=self.Manual(),
             session=FakeSession(),
-            valveCombo=SimpleNamespace(currentIndex=lambda: 2),
+            valveCombo=SimpleNamespace(currentData=lambda: 3),
             syringePortCombo=SimpleNamespace(currentText=lambda: "2"),
             speedCombo=SimpleNamespace(currentData=lambda: 500.0),
             volumeSpinBox=SimpleNamespace(value=lambda: 300),
@@ -788,16 +758,20 @@ class TestMainWindowJobs:
     runs, and asks before closing under a live job (the system then stops it
     before the devices close)."""
 
-    def test_the_other_tab_goes_dead_for_the_length_of_the_job(self):
+    def _tabs(self, kind):
         enabled = {}
-        stub = SimpleNamespace(RUN_TAB=0, MANUAL_TAB=1,
+        stub = SimpleNamespace(RUN_TAB=0, MANUAL_TAB=1, session=FakeSession(kind=kind),
                                tabWidget=SimpleNamespace(setTabEnabled=enabled.__setitem__))
-        gui.FluidicsControlGUI._renderTabs(stub, "run")
-        assert enabled == {0: True, 1: False}
-        gui.FluidicsControlGUI._renderTabs(stub, "manual")
-        assert enabled == {0: False, 1: True}
-        gui.FluidicsControlGUI._renderTabs(stub, None)
-        assert enabled == {0: True, 1: True}
+        gui.FluidicsControlGUI._renderTabs(stub)
+        return enabled
+
+    def test_the_other_tab_goes_dead_for_the_length_of_the_job(self):
+        """The tabs follow the session, not the announcement they were
+        posted with: _renderTabs takes no kind, so a notification held up
+        behind a modal cannot deaden a tab for a job that has ended."""
+        assert self._tabs("run") == {0: True, 1: False}
+        assert self._tabs("manual") == {0: False, 1: True}
+        assert self._tabs(None) == {0: True, 1: True}
 
     def _closing(self, busy):
         session = FakeSession(kind="run" if busy else None)
@@ -829,14 +803,16 @@ class TestRunDisplayClocks:
 
     def test_a_new_run_starts_its_clocks_fresh(self):
         started = []
+        labeled = []
         stub = SimpleNamespace(
-            total_time=300, total_sequences=7,
-            sequenceLabel=SimpleNamespace(setText=lambda t: None),
+            total_time=300,
+            sequenceLabel=SimpleNamespace(setText=labeled.append),
             timer=SimpleNamespace(start=started.append),
             _renderRunControls=lambda: None,
         )
-        gui.SequencesWidget._beginRunDisplay(stub)
+        gui.SequencesWidget._beginRunDisplay(stub, 7)
         assert stub.total_time is None, "the old estimate would price the new run"
+        assert labeled == ["0/7 sequences"]
         assert started == [1000]
 
     def test_the_tick_outlives_the_estimate(self):
@@ -879,7 +855,10 @@ class TestPickConfig:
     def test_the_rigs_own_config_wins_and_is_remembered_absolutely(self, picking):
         picking.write("config.yaml")
         picking.settings["config_path"] = picking.write("elsewhere.yaml")
-        assert gui.pick_config() is not None
+        config = gui.pick_config()
+        assert config is not None
+        assert config.source_path == picking.settings["config_path"], \
+            "the config's source is the file save_config must write back to"
         remembered = picking.settings["config_path"]
         assert remembered.endswith("config.yaml"), "the remembered file outranked the rig's own"
         assert os.path.isabs(remembered), \
@@ -888,7 +867,8 @@ class TestPickConfig:
     def test_the_cli_path_outranks_everything(self, picking):
         picking.write("config.yaml")
         given = picking.write("given.yaml")
-        assert gui.pick_config(given) is not None
+        config = gui.pick_config(given)
+        assert config is not None and config.source_path == os.path.abspath(given)
         assert picking.settings["config_path"] == os.path.abspath(given)
 
     def test_the_last_picked_file_serves_when_the_rig_has_none(self, picking):
@@ -925,37 +905,44 @@ class TestBringupDialogs:
             gui.FluidicsControlGUI(None, is_simulation=True)
         assert dialogs and "free to rotate" in dialogs[0][1]
 
+    def test_inert_draw_protection_is_shown_under_the_flow_sensor_title(self, monkeypatch):
+        """The finding and the switch-off are bring-up's (fluidics.devices,
+        tested in test_devices); what is left to the window is the dialog,
+        titled like the tab it concerns. Called unbound: the method touches
+        only the hint table and a message box."""
+        from fluidics.devices import ISSUE_DRAW_PROTECTION
+        shown = []
+        monkeypatch.setattr(gui.QMessageBox, "warning",
+                            lambda parent, title, text: shown.append((title, text)))
+        stub = SimpleNamespace(_BRINGUP_HINTS=gui.FluidicsControlGUI._BRINGUP_HINTS)
+        gui.FluidicsControlGUI._report_bringup_issue(
+            stub, ISSUE_DRAW_PROTECTION, "Draw protection is configured for syringe_draw ...")
+        assert shown == [("Flow Sensor", "Draw protection is configured for syringe_draw ...")]
+
 
 class TestReAnchoring:
-    """When a sequence completes, what remains is the estimate of the ones
-    not yet run -- whatever the finished ones actually took. Called unbound
-    against stubs."""
+    """When a sequence completes, what remains is the estimate of the plan
+    entries not yet run -- whatever the finished ones actually took. Called
+    unbound against stubs."""
 
     def stub(self, durations, elapsed=100.0):
         return SimpleNamespace(
             session=FakeSession(kind="run", elapsed_seconds=elapsed),
-            sequenceLabel=SimpleNamespace(setText=lambda t: None),
-            total_sequences=len(durations), total_time=999.0,
-            _durations=list(durations),
-            _running_rows=[], highlightRow=lambda row: None,
+            _plan=plan_of(durations), total_time=999.0,
         )
 
     def test_a_completed_sequence_reanchors_the_countdown(self):
         stub = self.stub([60.0, 40.0, 20.0], elapsed=100.0)
-        gui.SequencesWidget._handle_progress(stub, 0, 1, "Completed")
+        gui.SequencesWidget._handle_run_event(
+            stub, SequenceCompleted("run-1", position=0))
         assert stub.total_time == pytest.approx(100.0 + 60.0), \
             "the remainder is the not-yet-run estimates from the clock's now"
 
-    def test_only_a_completion_reanchors(self):
-        stub = self.stub([60.0, 40.0])
-        for status in ("Started", "Incubating", "Paused"):
-            gui.SequencesWidget._handle_progress(stub, 0, 1, status)
-        assert stub.total_time == 999.0
-
-    def test_no_durations_means_no_reanchor(self):
-        stub = self.stub([])
-        gui.SequencesWidget._handle_progress(stub, 0, 1, "Completed")
-        assert stub.total_time == 999.0
+    def test_the_last_completion_anchors_to_the_clock_alone(self):
+        stub = self.stub([60.0, 40.0], elapsed=95.0)
+        gui.SequencesWidget._handle_run_event(
+            stub, SequenceCompleted("run-1", position=1))
+        assert stub.total_time == pytest.approx(95.0)
 
 
 class TestConfirmStart:
@@ -975,3 +962,317 @@ class TestConfirmStart:
         monkeypatch.setattr(gui.QMessageBox, "question",
                             lambda *args: gui.QMessageBox.Yes)
         assert gui.SequencesWidget._confirmStart(SimpleNamespace(), 60, 1) is True
+
+
+class TestPortNames:
+    """Renaming ports: the dialog collects the mapping, editPortNames writes
+    it into the config and the rig's own file, the combo repaints in place."""
+
+    def test_the_dialog_prefills_and_returns_only_named_ports(self, qapp):
+        dialog = gui.PortNamesDialog(None, [1, 2, 3, 4], {"port_2": "DAPI"})
+        assert [edit.text() for edit in dialog._edits.values()] == \
+            ["", "DAPI", "", ""]
+        dialog._edits[1].setText("  wash  ")
+        dialog._edits[2].setText("")            # cleared by the operator
+        dialog.accept()
+        assert dialog.result_mapping == {"port_1": "wash"}
+
+    def test_the_dialog_names_the_ports_the_rig_offers(self, qapp):
+        """A rig with gaps -- an unplumbed position between two lines --
+        gets a row per port it has, keyed by that port and not by row."""
+        dialog = gui.PortNamesDialog(None, [1, 5, 9], None)
+        assert list(dialog._edits) == [1, 5, 9]
+        dialog._edits[5].setText("bleach")
+        dialog.accept()
+        assert dialog.result_mapping == {"port_5": "bleach"}
+
+    def test_a_rename_lands_in_config_file_and_combo(self, qapp, monkeypatch,
+                                                     tmp_path, fixtures_dir):
+        config_path = str(tmp_path / "config.yaml")
+        shutil.copy(fixtures_dir / "flow_cell_config.yaml", config_path)
+        config = gui.load_config(config_path)
+
+        class FakeDialog:
+            def __init__(self, parent, port_count, mapping):
+                self.result_mapping = {"port_1": "DAPI"}
+
+            def exec_(self):
+                return QDialog.Accepted
+
+        monkeypatch.setattr(manual_control, "PortNamesDialog", FakeDialog)
+        refreshed = []
+        stub = SimpleNamespace(session=FakeSession(), config=config,
+                               _refreshPortNames=lambda: refreshed.append(True))
+        gui.ManualControlWidget.editPortNames(stub)
+        assert config.reagent_selection.selector_valves.name_mapping == \
+            {"port_1": "DAPI"}
+        assert refreshed == [True]
+        reloaded = gui.load_config(config_path)
+        assert reloaded.reagent_selection.selector_valves.name_mapping == \
+            {"port_1": "DAPI"}
+
+    def test_busy_refuses_before_the_dialog_opens(self, monkeypatch):
+        warned = []
+        monkeypatch.setattr(gui.QMessageBox, "warning",
+                            lambda parent, title, text: warned.append(title))
+        constructed = []
+        monkeypatch.setattr(manual_control, "PortNamesDialog",
+                            lambda *args: constructed.append(True))
+        stub = SimpleNamespace(session=FakeSession(kind="manual"))
+        gui.ManualControlWidget.editPortNames(stub)
+        assert warned == ["Rig busy"] and constructed == []
+
+    def _combo(self, qapp, ports, selected):
+        from qtpy.QtWidgets import QComboBox
+        combo = QComboBox()
+        for port, label in ports:
+            combo.addItem(label, port)
+        combo.setCurrentIndex(combo.findData(selected))
+        return combo
+
+    def test_the_repaint_keeps_the_selection_and_moves_no_valve(self, qapp):
+        combo = self._combo(qapp, [(1, "Port 1: "), (2, "Port 2: "),
+                                   (3, "Port 3: ")], selected=3)
+        moved = []
+        combo.currentIndexChanged.connect(moved.append)
+        stub = SimpleNamespace(
+            valveCombo=combo,
+            manual=SimpleNamespace(port_names=lambda: [
+                (1, "Port 1: DAPI"), (2, "Port 2: "), (3, "Port 3: ")]))
+        stub._fillPorts = _bind("_fillPorts", stub, gui.ManualControlWidget)
+        stub._selectPort = _bind("_selectPort", stub, gui.ManualControlWidget)
+        gui.ManualControlWidget._refreshPortNames(stub)
+        assert combo.currentData() == 3, "the rename moved the selection"
+        assert combo.itemText(0) == "Port 1: DAPI"
+        assert moved == [], "a rename must not move a valve"
+
+    def test_the_selection_survives_a_list_with_gaps(self, qapp):
+        """Ports the rig does not offer are absent, so the item at index
+        n is not port n+1 -- the selection follows its port."""
+        combo = self._combo(qapp, [(1, "Port 1: "), (5, "Port 5: "),
+                                   (9, "Port 9: ")], selected=9)
+        stub = SimpleNamespace(
+            valveCombo=combo,
+            manual=SimpleNamespace(port_names=lambda: [
+                (1, "Port 1: "), (5, "Port 5: x"), (9, "Port 9: ")]))
+        stub._fillPorts = _bind("_fillPorts", stub, gui.ManualControlWidget)
+        stub._selectPort = _bind("_selectPort", stub, gui.ManualControlWidget)
+        gui.ManualControlWidget._refreshPortNames(stub)
+        assert combo.currentData() == 9
+
+
+class TestShowingWhereTheValvesAre:
+    """Opening the tab paints the valve's current port. It must not move a
+    valve, and it must not name a port the valve is not on."""
+
+    def _stub(self, qapp, ports, current):
+        from qtpy.QtWidgets import QComboBox
+        combo = QComboBox()
+        for port in ports:
+            combo.addItem(f"Port {port}: ", port)
+        combo.setCurrentIndex(-1)
+        stub = SimpleNamespace(
+            valveCombo=combo,
+            manual=SimpleNamespace(current_port=lambda: current))
+        stub._selectPort = _bind("_selectPort", stub, gui.ManualControlWidget)
+        return combo, stub
+
+    def test_it_selects_the_port_the_valves_are_on(self, qapp):
+        combo, stub = self._stub(qapp, [1, 5, 9], current=5)
+        moved = []
+        combo.currentIndexChanged.connect(moved.append)
+        gui.ManualControlWidget._showCurrentPort(stub)
+        assert combo.currentData() == 5
+        assert moved == [], "painting the current port moved a valve"
+
+    def test_a_port_the_rig_does_not_offer_leaves_the_box_blank(self, qapp):
+        """Port 1 at power-on, on a rig whose port 1 has no tubing volume.
+        Coercing the unmatched -1 to index 0 would name port 5 while the
+        valve sat on port 1."""
+        combo, stub = self._stub(qapp, [5, 9], current=1)
+        gui.ManualControlWidget._showCurrentPort(stub)
+        assert combo.currentIndex() == -1
+        assert combo.currentData() is None
+
+
+class TestUsageTable:
+    """The run tab's per-port table: painted from the ledger's snapshot,
+    names read fresh from the config at each paint, hidden when empty."""
+
+    def _stub(self, rows):
+        from qtpy.QtWidgets import QTableWidget
+        table = QTableWidget(0, 3)
+        stub = SimpleNamespace(
+            usageTable=table,
+            system=SimpleNamespace(
+                usage=SimpleNamespace(rows=lambda: list(rows))),
+        )
+        return stub, table
+
+    def test_totals_paint_with_fresh_names(self, qapp):
+        stub, table = self._stub([(1, None, 500.0), (3, "DAPI", 1500.0)])
+        gui.SequencesWidget._renderUsage(stub)
+        assert not table.isHidden()
+        assert table.rowCount() == 2
+        rows = [(table.item(r, 0).text(), table.item(r, 1).text(),
+                 table.item(r, 2).text()) for r in range(2)]
+        assert rows == [("1", "", "500"), ("3", "DAPI", "1500")]
+
+    def test_nothing_drawn_hides_the_table(self, qapp):
+        stub, table = self._stub([])
+        table.setVisible(True)
+        gui.SequencesWidget._renderUsage(stub)
+        assert table.isHidden()
+
+
+class TestHeldVolumePaint:
+    def test_the_bar_paints_the_published_reading(self, qapp):
+        from qtpy.QtWidgets import QProgressBar
+        bar = QProgressBar()
+        bar.setRange(0, 5000)
+        stub = SimpleNamespace(plungerPositionBar=bar)
+        gui.ManualControlWidget._handle_held_volume(stub, 2600.0)
+        assert bar.value() == 2600
+
+
+class TestResumeOffer:
+    """After an early end, RunEnded names the plan entry in flight; the
+    offer prices the plan's tail and, on Yes, runs exactly it -- the
+    checkboxes are never touched. Called unbound against stubs."""
+
+    def _stub(self, monkeypatch, answer=gui.QMessageBox.No, plan=(),
+              titled=None):
+        asked = []
+
+        def question(*args):
+            asked.append(args[2])
+            return answer
+
+        monkeypatch.setattr(gui.QMessageBox, "question", question)
+        started = []
+        stub = SimpleNamespace(
+            _plan=plan,
+            # What the tree would say now, so a regression that asks the
+            # model instead of the plan prints this and fails.
+            _model=SimpleNamespace(title=lambda row: titled),
+            system=SimpleNamespace(
+                run=lambda seqs, plan=None: started.append(plan)),
+            _beginRunDisplay=lambda count: started.append(("display", count)),
+            asked=asked, started=started,
+        )
+        stub._startRun = lambda seqs, plan: gui.SequencesWidget._startRun(
+            stub, seqs, plan)
+        return stub
+
+    def test_yes_runs_exactly_the_tail(self, monkeypatch):
+        plan = plan_of([10.0, 20.0, 30.0], rows=[0, 2, 3])
+        stub = self._stub(monkeypatch, answer=gui.QMessageBox.Yes, plan=plan)
+        gui.SequencesWidget._offerResume(stub, 1)
+        assert stub.started == [plan[1:], ("display", 2)], \
+            "the run must be the interrupted plan's tail, nothing else"
+
+    def test_no_runs_nothing(self, monkeypatch):
+        stub = self._stub(monkeypatch, plan=plan_of([10.0, 20.0]))
+        gui.SequencesWidget._offerResume(stub, 0)
+        assert stub.started == []
+
+    def test_the_offer_names_the_point_and_carries_the_bill(self, monkeypatch):
+        """One dialog is both the resume point and the confirm: the entry's
+        repeat k/n and the tail's own estimate are in the text."""
+        from ..worker_helpers import plan_for
+        plan = plan_for([{"type": "priming", "name": "prime", "repeat": 2}],
+                        seconds=[45.0, 45.0])
+        # The row was renamed mid-run: the offer must name what the plan
+        # captured -- what will actually execute.
+        stub = self._stub(monkeypatch, plan=plan, titled="renamed later")
+        gui.SequencesWidget._offerResume(stub, 1)
+        text = stub.asked[0]
+        assert "prime" in text and "renamed later" not in text
+        assert "repeat 2/2" in text
+        assert "1 sequence(s) remain" in text
+        assert "00:00:45" in text
+
+    def test_a_finished_run_offers_nothing(self, monkeypatch):
+        """RunEnded carries position=None when the run finished; there is
+        nowhere to resume from and no question to ask."""
+        monkeypatch.setattr(gui.QMessageBox, "information", lambda *args: None)
+        offered = []
+        stub = SimpleNamespace(_offerResume=lambda position: offered.append(position))
+        gui.SequencesWidget._reportRunEnded(
+            stub, RunEnded("run-1", "finished", None, 5.0, position=None))
+        assert offered == []
+
+
+class TestStaleStateNone:
+    def test_a_stale_none_does_not_clear_a_run_already_started(self):
+        """The resume offer starts the tail from inside the old run's
+        RunEnded dialog chain; the old state(None) can land after it. The
+        reset must apply only if the rig is still idle at delivery."""
+        stopped = []
+        stub = Quiet()
+        stub.session = FakeSession(kind="run")     # the tail is already going
+        stub.timer = SimpleNamespace(stop=lambda: stopped.append(True))
+        stub._renderRunControls = lambda: None
+        gui.SequencesWidget._handle_state(stub)
+        assert stopped == [], "a stale state(None) stopped the new run's clock"
+
+    def test_a_current_none_still_resets(self):
+        stopped = []
+        stub = Quiet()
+        stub.session = FakeSession()               # idle: the reset is real
+        stub.timer = SimpleNamespace(stop=lambda: stopped.append(True))
+        stub._renderRunControls = lambda: None
+        gui.SequencesWidget._handle_state(stub)
+        assert stopped == [True]
+
+
+class TestPostsToQtThread:
+    def test_a_missing_handler_fails_where_it_was_posted(self, qapp):
+        """The target is resolved on the producer's thread. A renamed
+        handler must fail at the call site, not as an AttributeError
+        inside event() on the Qt thread -- where, per run_log's note on
+        sys.excepthook, PyQt can take the process with it."""
+        from qtpy.QtCore import QObject
+        from fluidics.qt.support import PostsToQtThread
+
+        class Poster(PostsToQtThread, QObject):
+            pass
+
+        poster = Poster()
+        with pytest.raises(AttributeError):
+            poster._post_event("_a_handler_that_was_renamed")
+
+
+class TestDetachOnDestroy:
+    """The embedded widgets must remove exactly the callbacks they registered:
+    Subscribers.unsubscribe deregisters by identity, and a fresh bound-method
+    access is a different object every time."""
+
+    def test_subscribe_until_detached_removes_exactly_what_it_registered(self):
+        from fluidics.qt.support import subscribe_until_detached
+
+        feeds = [Subscribers("warnings"), Subscribers("state"), Subscribers("events")]
+        callbacks = [(lambda *a: None), (lambda *a: None), (lambda *a: None)]
+        detach = subscribe_until_detached(*zip(feeds, callbacks))
+        for feed, callback in zip(feeds, callbacks):
+            assert feed._callbacks == [callback]
+        detach()
+        for feed in feeds:
+            assert feed._callbacks == []
+        detach()  # idempotent, like Subscribers.unsubscribe itself
+
+    def test_widgets_connect_the_detach_to_destroyed(self):
+        """Every widget that subscribes must hand it back. Source-read
+        rather than driven, for the three whose feeds need a whole system
+        to build; the sensor widgets pin the same invariant by behaviour
+        in test_gui_flow_widget/test_gui_temperature_widget."""
+        import inspect
+        from fluidics.qt import manual_control, sensor_plots, sequence_editor
+
+        for cls in (sequence_editor.SequencesWidget,
+                    manual_control.ManualControlWidget,
+                    sensor_plots.FlowSensorWidget,
+                    sensor_plots.TemperatureControlWidget):
+            src = inspect.getsource(cls.__init__)
+            assert "subscribe_until_detached(" in src, cls.__name__
+            assert "self.destroyed.connect(detach)" in src, cls.__name__

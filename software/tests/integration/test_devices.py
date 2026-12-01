@@ -13,14 +13,15 @@ from types import SimpleNamespace
 import pytest
 
 import fluidics.devices as devices_module
-from fluidics.control.config import TemperatureControllerConfig
+from fluidics.control.config import FlowSensorConfig, TemperatureControllerConfig
 from fluidics.control.controller import FluidControllerSimulation
 from fluidics.control.disc_pump import DiscPump
 from fluidics.control.flow_sensor import FlowSensorSimulation
 from fluidics.control.selector_valve import SelectorValveSystem
 from fluidics.control.syringe_pump import SyringePumpSimulation
 from fluidics.control.temperature_controller import TCMControllerSimulation
-from fluidics.devices import DeviceSet, build_devices, build_operations, build_worker
+from fluidics.devices import (DeviceSet, build_devices, build_operations, build_worker,
+                              draw_protection_available)
 from fluidics.errors import RunControl
 from fluidics.merfish_operations import MERFISHOperations
 from fluidics.open_chamber_operations import OpenChamberOperations
@@ -160,6 +161,62 @@ class TestSurvivableFailures:
         assert RecordingTCM.last.closes == 1
 
 
+class TestInertDrawProtection:
+    """Only the Flow Cell operations are handed the sensors, so a warn/stop
+    mode configured for any other application watches nothing. Bring-up says
+    so and switches it off, whoever is bringing the rig up -- the GUI, the
+    CLI, an embedder -- rather than leaving it to a window to notice."""
+
+    @staticmethod
+    def with_sensors(config, *modes):
+        config.flow_sensors = [
+            FlowSensorConfig(index=i, name=f"sensor_{i}", monitor=mode)
+            for i, mode in enumerate(modes, start=1)]
+        return config
+
+    def test_it_is_available_for_the_flow_cell_only(self, flow_cell_config,
+                                                   open_chamber_config):
+        assert draw_protection_available(flow_cell_config)
+        assert not draw_protection_available(open_chamber_config)
+
+    def test_a_configured_mode_is_reported_and_switched_off(self, open_chamber_config, built):
+        issues = RecordingIssues()
+        devices = built(self.with_sensors(open_chamber_config, "stop"),
+                        simulation=True, on_issue=issues)
+        assert [s.monitor for s in devices.flow_sensors] == ["off"]
+        assert [kind for kind, _ in issues.issues] == ["draw_protection"]
+        assert "sensor_1" in issues.issues[0][1]
+
+    def test_only_the_sensors_that_asked_are_named(self, open_chamber_config, built):
+        issues = RecordingIssues()
+        devices = built(self.with_sensors(open_chamber_config, "off", "warn"),
+                        simulation=True, on_issue=issues)
+        assert [s.monitor for s in devices.flow_sensors] == ["off", "off"]
+        (_, message), = issues.issues
+        assert "sensor_2" in message and "sensor_1" not in message
+
+    def test_sensors_already_off_are_not_reported(self, open_chamber_config, built):
+        issues = RecordingIssues()
+        built(self.with_sensors(open_chamber_config, "off"),
+              simulation=True, on_issue=issues)
+        assert issues.issues == []
+
+    def test_the_flow_cell_keeps_its_mode(self, flow_cell_config, built):
+        issues = RecordingIssues()
+        devices = built(self.with_sensors(flow_cell_config, "stop"),
+                        simulation=True, on_issue=issues)
+        assert [s.monitor for s in devices.flow_sensors] == ["stop"]
+        assert issues.issues == []
+
+    def test_a_headless_bringup_hears_it_too(self, open_chamber_config, built, caplog):
+        """No on_issue is the CLI's case: the notice goes to the log, where
+        before this lived in the library only the GUI ever said it."""
+        with caplog.at_level("WARNING", logger="fluidics"):
+            built(self.with_sensors(open_chamber_config, "stop"), simulation=True)
+        assert any("only available for the Flow Cell" in r.getMessage()
+                   for r in caplog.records)
+
+
 class TestBuildOperationsWiring:
     def test_the_operations_hold_one_accessor_for_the_run_s_signal(self, flow_cell_hardware):
         """One accessor, borrowed once in the constructor: before this the
@@ -175,17 +232,13 @@ class TestBuildWorker:
     def test_the_worker_waits_on_the_set_s_signal_and_makes_it_safe(self, flow_cell_config, built):
         """So neither entry point can forget half of the wiring: an abort that
         cannot reach the worker, or a TEC left on."""
+        from fluidics.subscribers import Subscribers
         devices = built(flow_cell_config, simulation=True)
-        on_error = lambda message: None
-        worker = build_worker(devices, object(), [], callbacks={"on_error": on_error})
+        events = Subscribers("test events")
+        worker = build_worker(devices, object(), (), "run-1", events)
         assert worker.run_control is devices.run_control
-        assert worker.callbacks["make_safe"] == devices.make_safe
-        assert worker.callbacks["on_error"] is on_error
-
-    def test_a_caller_s_make_safe_is_refused_not_silently_replaced(self, flow_cell_config, built):
-        devices = built(flow_cell_config, simulation=True)
-        with pytest.raises(ValueError, match="make_safe"):
-            build_worker(devices, object(), [], callbacks={"make_safe": lambda: []})
+        assert worker.make_safe == devices.make_safe
+        assert worker.events is events
 
 
 class TestBuildOperations:

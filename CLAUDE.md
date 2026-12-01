@@ -63,18 +63,23 @@ These must stay in sync. Same applies to `VALVE_POSITIONS`/`ValvesStates_t` and 
 - **`fluidics/control/controller.py`** — Core `FluidController` class wrapping serial communication; `FluidControllerSimulation` for testing without hardware
 - **`fluidics/control/syringe_pump.py`** — Tecan XCalibur syringe pump control (uses `tecancavro/` submodule); has simulation class
 - **`fluidics/control/selector_valve.py`** — `SelectorValveSystem` manages cascaded multi-port rotary valve routing with port-to-reagent mapping
-- **`fluidics/control/temperature_controller.py`** — TCM temperature controller with CRC32 checksums; has simulation class
+- **`fluidics/control/temperature_controller.py`** — TCM temperature controller: an ASCII protocol over serial, each reply checked against the parameter asked for; polls temperature and the TEC's output voltage and current for the GUI; has simulation class
 - **`fluidics/control/disc_pump.py`** — Peristaltic disc pump wrapper
 - **`fluidics/control/_def.py`** — Shared constants (command IDs, valve positions, sensor params, PID limits)
 - **`fluidics/sequences.py`** — Sequence loading/saving/validation with pydantic discriminated union models
 - **`fluidics/merfish_operations.py`** — MERFISH experiment sequence logic
 - **`fluidics/open_chamber_operations.py`** — Open chamber experiment sequence logic
 - **`fluidics/manual_operations.py`** — `ManualOperations(devices)`: the manual tab's verbs (open port, extract, dispense, empty to waste, aspirate) as blocking, Qt-free methods; the GUI runs them off-thread, scripts call them directly
-- **`fluidics/experiment_worker.py`** — The run loop: iterates the sequences, reports through callbacks
+- **`fluidics/events.py`** — The run's boundary vocabulary: `PlanEntry` (the run plan — one entry per sequence repeat, priced, carrying its source row) and the typed events (`RunStarted`…`RunEnded`) published on `session.events`
+- **`fluidics/experiment_worker.py`** — The run loop: iterates the run plan, publishes the boundary events, records its outcome for the session's RunEnded
+- **`fluidics/usage.py`** — `ReagentUsage`: per-port reagent totals, fed by the pump's `draws` channel joined with the valve system's open port; resets at each run's start, logs totals at its end; `system.usage`
 - **`fluidics/subscribers.py`** — `Subscribers`: the callback list with isolated dispatch that the MCU packet stream, the flow sensors, the TCM and the run session all publish through
-- **`fluidics/time_estimate.py`** — `estimate_run_time(config, sequences)`: the run-time estimate, computed by replaying the sequences against a simulated twin of the config and totalling the chains the operations actually queue; one figure per sequence, never touches hardware, falls back rather than blocking a run
+- **`fluidics/time_estimate.py`** — `plan_run(config, sequences)`: the run plan, each entry priced by replaying the sequences against a simulated twin of the config; never touches hardware, falls back rather than blocking a run (`estimate_run_time` wraps it for pricing-only callers)
 - **`fluidics/run_session.py`** — `RunSession(devices)`: the one job on the rig at a time (a run or a manual move) — starts it off the caller's thread, says whether the rig is busy, stops it, waits for it, resets the run's signal when it ends
-- **`fluidics/system.py`** — `FluidicsSystem`: the rig as one object — `build(config, simulation)` brings the devices up and assembles `devices`, `operations`, `manual`, `session` and a `warnings` channel; `run()`, `run_manual()`, and `close(timeout)`, which stops whatever job is running before the devices go. What the GUI, the CLI and scripts hold
+- **`fluidics/sequence_list.py`** — `SequenceList`: the editor's model with no Qt in it — the rows as typed, each row's verdict, what a run would take (`included`, `validated`), and the verbs that change them. A script or an embedder can hold one without a QApplication
+- **`fluidics/sensor_series.py`** — `SensorSeries`, the one sample buffer: producers append, a GUI reads a window on its own clock; the plots hold their series in these. Recording is not here — each plot writes its own CSV, the flow one carrying the draw-protection fault column
+- **`fluidics/qt/`** — the importable Qt widgets (`support`, `sequence_editor`, `manual_control`, `sensor_plots`); `gui.py` is the standalone application that arranges them
+- **`fluidics/system.py`** — `FluidicsSystem`: the rig as one object — `build(config, simulation)` brings the devices up and assembles `devices`, `operations`, `manual`, `session` and a `warnings` channel; `run()`, `run_manual()`, and `close(timeout)`, which stops whatever job is running before the devices go. What the GUI, the CLI and scripts hold. `run()` is where the time-zero gate lives (`validate_sequences`), so nothing starts unchecked whoever starts it
 
 ### Firmware Module Structure
 
@@ -93,7 +98,7 @@ These must stay in sync. Same applies to `VALVE_POSITIONS`/`ValvesStates_t` and 
 
 `fluidics/sequences.py` defines pydantic models using a discriminated union on the `type` field. Each sequence type has only the fields it needs:
 - **Fluidic types** (`flow_reagent`, `add_reagent`, `clear_and_add_reagent`, `wash_constant_flow`, `priming`, `clean_up`): `fluidic_port`, `flow_rate`, `volume`; some also have `fill_tubing_with`
-- **`set_temperature`**: `temperature` field only
+- **`set_temperature`**: `temperature`, plus optional `wait` (default true; false writes the target, switches the output on and moves on without waiting for it to be reached)
 - **All types** share: `name` (optional label), `repeat`, `include`, `incubation_time`
 
 Per-application available types are defined in `APPLICATION_SEQUENCES` dict. Models use `extra='forbid'` to catch typos.
