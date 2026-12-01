@@ -16,6 +16,7 @@ from fluidics.control.config import (
 from fluidics.errors import DeviceError
 from fluidics.devices import (
     ISSUE_DRAW_PROTECTION,
+    ISSUE_FIRMWARE,
     ISSUE_FLOW_SENSORS,
     ISSUE_TEMPERATURE_CONTROLLER,
     draw_protection_available,
@@ -147,6 +148,7 @@ class FluidicsControlGUI(PostsToQtThread, QMainWindow):
             "\n\nCheck that the sensor is connected to the matching I2C "
             "index. The Flow Sensor tab will not be available."),
         ISSUE_DRAW_PROTECTION: ("Flow Sensor", ""),
+        ISSUE_FIRMWARE: ("Controller Firmware", ""),
     }
 
     def _report_bringup_issue(self, kind, message):

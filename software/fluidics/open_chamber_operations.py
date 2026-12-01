@@ -1,6 +1,7 @@
 import logging
 from .errors import Cancelled, OperationError
 from . import sequence_utils
+from .sequences import waits_for_target
 
 _logger = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ class OpenChamberOperations():
                 clean_up=True)
         elif seq_type == "set_temperature":
             self.set_temperature(sequence['temperature'],
-                                 wait=sequence.get('wait', True))
+                                 wait=waits_for_target(sequence))
         else:
             raise ValueError(f"Unknown sequence type: {seq_type}")
 

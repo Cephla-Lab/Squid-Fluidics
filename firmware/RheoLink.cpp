@@ -69,7 +69,7 @@ RheoLink::RheoLink()
   -----------------------------------------------------------------------------
   DESCRIPTION: begin() initializes the I2C bus
 
-  OPERATION:   We set the I2C address. The Wire library handles setting the low bit for read/write so we shift the address down a bit. Then, we store the I2C bus object pointer to a local variable
+  OPERATION:   We store the address (shifted for Wire), then probe the valve with retries; the valve counts as initialized only if the probe is acknowledged.
 
   ARGUMENTS:
       TwoWire *w:      Pointer to TwoWire object for I2C
@@ -95,17 +95,33 @@ RheoLink::RheoLink()
 uint8_t RheoLink::begin(TwoWire &w, uint8_t address, uint8_t p_min, uint8_t p_max) {
 
   address_ = address >> 1;
-  
+
   w_ = &w;
   w_->begin();
-  w_->beginTransmission(address_);
-
-  init_ = true;
 
   pos_min = p_min;
   pos_max = p_max;
 
-  return w_->endTransmission(address_);
+  // Initialized only if the valve answers. A valve NACKs while it is moving
+  // (IDEX RheoLink protocol 2321383F, "Busy Status"), so the probe gets the
+  // retry budget send_command() uses. Marking a silent valve initialized made
+  // every later status read on the shared bus spend that budget again.
+  uint8_t err;
+  uint8_t retry_count = 0;
+  do {
+    w_->beginTransmission(address_);
+    err = w_->endTransmission();
+    if (err == 0) {
+      break;
+    }
+    if (retry_count < RheoLink_MAX_RETRIES) {
+      delay(RheoLink_RETRY_DELAY);
+    }
+    retry_count++;
+  } while (retry_count <= RheoLink_MAX_RETRIES);
+
+  init_ = (err == 0);
+  return err;
 }
 /*
   -----------------------------------------------------------------------------
@@ -135,7 +151,7 @@ uint8_t RheoLink::begin(TwoWire &w, uint8_t address, uint8_t p_min, uint8_t p_ma
   DEPENDENCIES: Wire.h
   -----------------------------------------------------------------------------
 */
-uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
+uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data, uint8_t max_retries) {
   uint8_t checksum;
   uint8_t err;
   uint8_t retry_count = 0;
@@ -145,7 +161,7 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
   }
   
   // Retry loop for robust communication: one attempt plus up to
-  // RheoLink_MAX_RETRIES retries, then give up with the last error.
+  // max_retries retries, then give up with the last error.
   // The exit must not depend on the counter still advancing: it used to
   // stop at the limit while the loop condition still held, so a bus that
   // never answers (valve unpowered or unplugged) spun here forever, and
@@ -167,7 +183,7 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
     w_->endTransmission();
 
     // Done on success, or once the retries are spent
-    if (err == 0 || retry_count >= RheoLink_MAX_RETRIES) {
+    if (err == 0 || retry_count >= max_retries) {
       break;
     }
 
@@ -206,12 +222,12 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
   DEPENDENCIES: Wire.h
   -----------------------------------------------------------------------------
 */
-uint8_t RheoLink::read_register(RheoLinkCommand_t target){
+uint8_t RheoLink::read_register(RheoLinkCommand_t target, uint8_t max_retries){
   if (!init_){
     return 22;
   }
   
-  uint8_t err = this->send_command(target);
+  uint8_t err = this->send_command(target, 'x', max_retries);  // 'x': RheoLink_DUMMY_DATA
 
   // If there was a problem connecting, return an error
   if(err != 0){
@@ -228,7 +244,7 @@ uint8_t RheoLink::read_register(RheoLinkCommand_t target){
     bytes_received = w_->requestFrom(address_, 3, true);
 
     // Done on data, or once the retries are spent
-    if (bytes_received > 0 || retry_count >= RheoLink_MAX_RETRIES) {
+    if (bytes_received > 0 || retry_count >= max_retries) {
       break;
     }
 
@@ -252,172 +268,3 @@ uint8_t RheoLink::read_register(RheoLinkCommand_t target){
 }
 
 
-/*
-  -----------------------------------------------------------------------------
-  DESCRIPTION: block_until_done() blocks operation until the selector valve is done moving, then returns the error code.
-
-  OPERATION:   We first record the initial time. Then, we read the the status register until we stop seeing a data read error or we time out. We then report the error.
-
-  ARGUMENTS: NONE
-
-  RETURNS:
-      uint8_t err: The value or error code.
-
-  INPUTS / OUTPUTS: Data is sent over I2C.
-
-  LOCAL VARIABLES:
-      uint8_t err: Stores the error values
-      uint32_t t0: Stores the initial time
-
-  SHARED VARIABLES:
-     TwoWire *w_: pointer to stream object
-
-  GLOBAL VARIABLES: None
-
-  DEPENDENCIES: Wire.h
-  -----------------------------------------------------------------------------
-*/
-uint8_t RheoLink::block_until_done(uint32_t timeout){
-  if (!init_){
-    return 22;
-  }
-  
-  uint8_t err = this->read_register(RheoLink_STATUS);
-  uint32_t t0 = millis();
-  while((err < 40) and (err >=30) and ((millis() - t0) < timeout)){
-    // If error is 30 - 39 AND we didn't time out yet, wait a bit and get the error again
-    delay(5);
-    err = this->read_register(RheoLink_STATUS);
-  }
-  return err;
-}
-
-
-/*
-  -----------------------------------------------------------------------------
-  DESCRIPTION: block_until_position_reached() blocks operation until the selector valve reaches a specific position, then returns the error code.
-
-  OPERATION:   We first record the initial time and validate the target position. Then, we read the status register until we get the target position, encounter an error, or time out. We return the final status.
-
-  ARGUMENTS:
-      uint8_t pos: The target position to wait for (must be between pos_min and pos_max)
-      uint32_t timeout: Maximum time to wait in milliseconds (default: RheoLink_TIMEOUT)
-
-  RETURNS:
-      uint8_t err: The final status or error code
-                   pos - Success, valve reached target position
-                   22 - Not initialized
-                   11 - Position out of range
-                   35 - Timeout waiting for position
-                   Other error codes from read_register()
-
-  INPUTS / OUTPUTS: Data is sent over I2C.
-
-  LOCAL VARIABLES:
-      uint8_t current_pos: Stores the current position readings
-      uint32_t t0: Stores the initial time
-
-  SHARED VARIABLES:
-     TwoWire *w_: pointer to stream object
-     pos_min, pos_max: minimum and maximum valid positions
-
-  GLOBAL VARIABLES: None
-
-  DEPENDENCIES: Wire.h
-  -----------------------------------------------------------------------------
-*/
-uint8_t RheoLink::block_until_position_reached(uint8_t pos, uint32_t timeout){
-
-  uint8_t current_pos = this->read_register(RheoLink_STATUS);
-  uint32_t t0 = millis();
-
-  while((millis() - t0) < timeout){
-    // If we got the target position, return success
-    if(current_pos == pos){
-      return 0;
-    }
-    // If other position is reported, return an error
-    if(current_pos > pos_max){
-      return 1;
-    }
-    // Wait a bit and check position again
-    delay(5);
-    current_pos = this->read_register(RheoLink_STATUS);
-  }
-
-  // If we timed out, return timeout error
-  return 35;
-}
-
-
-/*
-  -----------------------------------------------------------------------------
-  DESCRIPTION: set_position() sets the valve to a specific position with error handling
-
-  OPERATION:   We first check if the device is initialized and if the position is within valid range.
-               Then we send the position command and optionally wait for completion or specific position.
-
-  ARGUMENTS:
-      uint8_t pos: The target position (must be between pos_min and pos_max)
-      bool wait_for_completion: Whether to block until operation completes (default: true)
-      bool wait_for_position: If true, wait for exact position; if false, wait for movement to stop (default: false)
-      uint32_t timeout: Maximum time to wait for completion in milliseconds (default: RheoLink_TIMEOUT)
-
-  RETURNS:
-      uint8_t err: Error code or success
-                   0 - Success (or target position if wait_for_position=true)
-                   22 - Not initialized
-                   11 - Position out of range
-                   35 - Timeout (if wait_for_position=true)
-                   Other codes from send_command(), block_until_done(), or block_until_position_reached()
-
-  INPUTS / OUTPUTS: Data is sent over I2C.
-
-  LOCAL VARIABLES:
-      uint8_t err: Stores the error values
-
-  SHARED VARIABLES:
-     pos_min, pos_max: minimum and maximum valid positions
-
-  GLOBAL VARIABLES: None
-
-  DEPENDENCIES: Wire.h
-  -----------------------------------------------------------------------------
-*/
-uint8_t RheoLink::set_position(uint8_t pos, bool wait_for_completion, uint32_t timeout) {
-  // Check if device is initialized
-  if (!init_) {
-    return 22;
-  }
-
-  // Validate position is within range
-  if (pos < pos_min || pos > pos_max) {
-    return 11; // Position out of range error
-  }
-
-  uint8_t err;
-  uint8_t retry_count = 0;
-  uint8_t MAX_RETRIES = 3;
-
-  do {
-    // Send the position command
-    err = this->send_command(RheoLink_POS, pos);
-
-    // If there was an error sending the command, return it
-    if (err != 0) {
-      return err;
-    }
-
-    // If requested, wait for the valve to reach the specific position
-    if (wait_for_completion) {
-        err = this->block_until_position_reached(pos, timeout);
-        if (err == 0)
-          break;
-    }
-
-    retry_count++;
-
-  } while (retry_count <= MAX_RETRIES);
-
-  return err;
-}

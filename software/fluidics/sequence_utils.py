@@ -17,8 +17,7 @@ def set_temperature(tc, target, run_control, wait=True):
     out of the wait. If `tc` is None, logs a warning and returns.
 
     wait=False returns as soon as the target is written and the output is on:
-    no temperature is read, so there is nothing to time out on, and the run
-    carries on while the rig is still on its way there.
+    no temperature is read, so there is nothing to time out on.
     """
     if tc is None:
         _logger.warning("No temperature controller found. Skipping temperature control sequence.")

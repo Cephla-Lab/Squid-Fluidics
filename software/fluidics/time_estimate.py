@@ -19,7 +19,7 @@ from .control._def import CMD_SET
 from .devices import build_devices, build_operations
 from .errors import RunControl
 from .events import PlanEntry
-from .sequences import sequence_label
+from .sequences import sequence_label, waits_for_target
 
 _logger = logging.getLogger(__name__)
 
@@ -129,8 +129,8 @@ def _replay(config, sequences):
             for _ in range(seq.get("repeat", 1)):
                 if seq["type"] == "set_temperature":
                     # The constant is the wait for the target; a step told
-                    # not to wait writes two commands and moves on.
-                    if seq.get("wait", True):
+                    # not to wait has none.
+                    if waits_for_target(seq):
                         fixed += SET_TEMPERATURE_SECONDS
                 else:
                     ops.process_sequence(seq)

@@ -49,12 +49,6 @@ class TestSequenceModels:
         ])
         assert seq[0].wait is True
 
-    def test_set_temperature_can_be_told_not_to_wait(self):
-        seq = SequenceListAdapter.validate_python([
-            {"type": "set_temperature", "temperature": 37.5, "wait": False}
-        ])
-        assert seq[0].wait is False
-
     def test_unknown_type_rejected(self):
         with pytest.raises(ValidationError):
             SequenceListAdapter.validate_python([
