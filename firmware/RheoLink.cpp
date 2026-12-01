@@ -151,7 +151,7 @@ uint8_t RheoLink::begin(TwoWire &w, uint8_t address, uint8_t p_min, uint8_t p_ma
   DEPENDENCIES: Wire.h
   -----------------------------------------------------------------------------
 */
-uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
+uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data, uint8_t max_retries) {
   uint8_t checksum;
   uint8_t err;
   uint8_t retry_count = 0;
@@ -160,8 +160,13 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
     return 22;
   }
   
-  // Retry loop for robust communication
-  do {
+  // Retry loop for robust communication: one attempt plus up to
+  // max_retries retries, then give up with the last error.
+  // The exit must not depend on the counter still advancing: it used to
+  // stop at the limit while the loop condition still held, so a bus that
+  // never answers (valve unpowered or unplugged) spun here forever, and
+  // loop() with it -- the MCU went silent and the host hung at bring-up.
+  while (true) {
     checksum = address_ << 1;
 
     w_->beginTransmission(address_);
@@ -177,18 +182,15 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
     w_->beginTransmission(0);
     w_->endTransmission();
 
-    // If successful, break out of retry loop
-    if (err == 0) {
+    // Done on success, or once the retries are spent
+    if (err == 0 || retry_count >= max_retries) {
       break;
     }
 
-    // If we have retries left, wait and try again
-    if (retry_count < RheoLink_MAX_RETRIES) {
-      delay(RheoLink_RETRY_DELAY);
-      retry_count++;
-    }
-
-  } while (retry_count <= RheoLink_MAX_RETRIES);
+    // Wait and try again
+    delay(RheoLink_RETRY_DELAY);
+    retry_count++;
+  }
   
   return err;
 }
@@ -220,12 +222,12 @@ uint8_t RheoLink::send_command(RheoLinkCommand_t cmd, uint8_t data ) {
   DEPENDENCIES: Wire.h
   -----------------------------------------------------------------------------
 */
-uint8_t RheoLink::read_register(RheoLinkCommand_t target){
+uint8_t RheoLink::read_register(RheoLinkCommand_t target, uint8_t max_retries){
   if (!init_){
     return 22;
   }
   
-  uint8_t err = this->send_command(target);
+  uint8_t err = this->send_command(target, 'x', max_retries);  // 'x': RheoLink_DUMMY_DATA
 
   // If there was a problem connecting, return an error
   if(err != 0){
@@ -236,22 +238,20 @@ uint8_t RheoLink::read_register(RheoLinkCommand_t target){
   uint8_t retry_count = 0;
   uint8_t bytes_received = 0;
 
-  do {
+  // Same bound as send_command(): the exit cannot depend on the counter
+  while (true) {
     // Request the data
     bytes_received = w_->requestFrom(address_, 3, true);
 
-    // If we got data, break out of retry loop
-    if(bytes_received > 0){
+    // Done on data, or once the retries are spent
+    if (bytes_received > 0 || retry_count >= max_retries) {
       break;
     }
 
-    // If we have retries left, wait and try again
-    if (retry_count < RheoLink_MAX_RETRIES) {
-      delay(RheoLink_RETRY_DELAY);
-      retry_count++;
-    }
-
-  } while (retry_count <= RheoLink_MAX_RETRIES);
+    // Wait and try again
+    delay(RheoLink_RETRY_DELAY);
+    retry_count++;
+  }
 
   // If we didn't get any data after all retries, return an error
   if(bytes_received == 0){

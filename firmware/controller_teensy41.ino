@@ -164,7 +164,7 @@ void loop() {
     // SELECTOR VALVE STATUS
     uint8_t selectorvalve_status[SELECTORVALVE_QTY];
     for (uint8_t i = 0; i < SELECTORVALVE_QTY; i++) {
-      selectorvalve_status[i] = byte(selectorvalves[i].read_register(RheoLink_STATUS));
+      selectorvalve_status[i] = byte(selectorvalves[i].read_register(RheoLink_STATUS, RheoLink_NO_RETRY));
     }
     // PRESSURE
     // Sized SSCX_MAX, not SSCX_QTY: indices 0 and 1 are read unconditionally
@@ -261,21 +261,26 @@ void loop() {
       case INTERNAL_STATE_MOVING_ROTARY: {
           // Each active valve is judged the way the old blocking wait in
           // set_position() judged it, once per tick instead of in a delay
-          // loop: the target position ends its move; a status above pos_max
-          // (an error report) or a per-attempt timeout re-sends the
-          // position, up to the same four attempts in all. All active
-          // valves move in parallel -- CLEAR homes every valve at once.
+          // loop: the target position ends its move; an error the valve
+          // reports (a status above pos_max) or a per-attempt timeout
+          // re-sends the position, up to the same four attempts in all. A
+          // poll the valve did not answer is not an error report: a valve
+          // NACKs for the whole of a move, so it means "still moving", and
+          // only the timeout ends that wait. All active valves move in
+          // parallel -- CLEAR homes every valve at once.
           bool any_moving = false;
           bool failed = false;
           for (uint8_t i = 0; i < SELECTORVALVE_QTY; i++) {
             if (rotary_target[i] == 0) {
               continue;
             }
-            if (selectorvalve_status[i] == rotary_target[i]) {
+            uint8_t status = selectorvalve_status[i];
+            if (status == rotary_target[i]) {
               rotary_target[i] = 0;
               continue;
             }
-            if ((selectorvalve_status[i] > selectorvalves[i].pos_max)
+            bool busy = RheoLink_no_answer(status);
+            if ((!busy && status > selectorvalves[i].pos_max)
                 || ((millis() - rotary_attempt_ms[i]) > RheoLink_TIMEOUT)) {
               if (rotary_retries[i] < ROTARY_MAX_RETRIES) {
                 rotary_retries[i]++;
@@ -513,7 +518,7 @@ void sendStatusPacket() {
   // driver's 22 ("not initialized") -- which the host reads as "no valve".
   for (uint8_t i = 0; i < SELECTORVALVE_QTY; i++) {
     buffer_tx[VALVE_POS_OFFSET[i]] = selectorvalves[i].initialized()
-        ? byte(selectorvalves[i].read_register(RheoLink_STATUS)) : 0;
+        ? byte(selectorvalves[i].read_register(RheoLink_STATUS, RheoLink_NO_RETRY)) : 0;
   }
 
 #ifndef BOARD_V4S
@@ -653,6 +658,10 @@ void onPacketReceived(const uint8_t* buffer, size_t size) {
           if (!selectorvalves[i].initialized()) {
             continue;
           }
+          // A valve that does not answer -- absent, or moving because a move
+          // was interrupted -- reports at once, after the send's bounded
+          // retries; it is not homed. An immediate error was chosen over
+          // waiting out a move, since at send time the two look the same.
           uint8_t send_err = selectorvalves[i].send_command(RheoLink_POS, 1);
           err |= send_err;
           if (send_err == 0) {

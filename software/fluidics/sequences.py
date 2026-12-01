@@ -6,9 +6,11 @@ import re
 from typing import Annotated, Literal, Optional, Union, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, TypeAdapter
+from pydantic import (BaseModel, ConfigDict, Discriminator, Field, TypeAdapter,
+                      ValidationError)
 
-from .control.config import available_port_count
+from .control.config import available_ports, port_range_note
+from .files import atomic_write
 
 
 # --- Pydantic Models ---
@@ -21,6 +23,7 @@ class SequenceBase(BaseModel):
     repeat: int = Field(default=1, ge=1)
     include: bool = True
     incubation_time: float = Field(default=0, ge=0)
+    round: Optional[str] = None  # free grouping label (Squid renders rounds; harmless elsewhere)
 
 
 class FluidicSequence(SequenceBase):
@@ -62,6 +65,9 @@ class CleanUpSequence(FluidicSequence):
 class SetTemperatureSequence(SequenceBase):
     type: Literal["set_temperature"]
     temperature: float
+    # False: write the target, switch the output on and move on, rather than
+    # hold the run until the temperature is reached.
+    wait: bool = True
 
 
 Sequence = Annotated[
@@ -222,32 +228,130 @@ def save_sequences_yaml(sequences: list[dict], path: str) -> None:
         ordered.update(d)
         reordered.append(ordered)
 
-    with open(path, "w") as f:
+    with atomic_write(path) as f:
         yaml.safe_dump({"sequences": reordered}, f, default_flow_style=False, sort_keys=False)
 
 
-def sequence_port_problems(seq: dict, limit: int) -> list[str]:
-    """The out-of-range port fields of one sequence, as "field=value"
-    messages; empty when every port fits within `limit`.
+# The port-valued fields of a sequence, and whether a falsy value means
+# "no port here" rather than port 0. There is no model metadata to derive
+# this from: a new sequence type carrying a port under another name must be
+# added here, or it only fails at run time through open_port's backstop.
+# Read by the entry points' pre-run check, the GUI's live per-row
+# validation, and the Add dialog, which offers a port combo for each.
+PORT_FIELDS = {"fluidic_port": False, "fill_tubing_with": True}
+
+
+def sequence_port_problems(seq: dict, ports) -> list[str]:
+    """The port fields of one sequence this rig does not offer, as
+    "field=value" messages; empty when every port is one of `ports`.
 
     A falsy fill_tubing_with (None, or the GUI dialog's 0) means "no fill"
     and is skipped, matching how the operations interpret it.
 
-    The port-valued fields are listed here by hand -- there is no model
-    metadata to derive them from. A new sequence type that carries a port
-    under another name must be added below, or it only fails at run time
-    through open_port's backstop. This is the one copy of that list: the
-    entry points' pre-run check and the GUI's live per-row validation both
-    read it.
+    The fields come from PORT_FIELDS, which is the one copy of that list.
     """
     problems = []
-    port = seq.get("fluidic_port")
-    if port is not None and not 1 <= port <= limit:
-        problems.append(f"fluidic_port={port}")
-    fill = seq.get("fill_tubing_with")
-    if fill and not 1 <= fill <= limit:
-        problems.append(f"fill_tubing_with={fill}")
+    for field, falsy_means_unset in PORT_FIELDS.items():
+        port = seq.get(field)
+        if port is None or (falsy_means_unset and not port):
+            continue
+        if port not in ports:
+            problems.append(f"{field}={port}")
     return problems
+
+
+def types_for_application(application: str) -> list[str]:
+    """The sequence types a rig with `application` offers -- one policy for
+    an unknown application (nothing), shared by the gate, the live paint,
+    and the Add dialog."""
+    return APPLICATION_SEQUENCES.get(application, [])
+
+
+def label_for_type(seq_type: str) -> str:
+    """A sequence type as the operator reads it, or the raw type if this
+    rig has no label for it -- the one lookup over SEQUENCE_TYPE_LABELS."""
+    return SEQUENCE_TYPE_LABELS.get(seq_type, seq_type)
+
+
+def sequence_label(seq: dict) -> Optional[str]:
+    """How a sequence is named in messages and logs: its own name, else
+    its raw type. The machine-readable half of the pair -- what the
+    editor shows a row is SequenceList.title(), which falls back to the
+    type's operator-facing label instead."""
+    return seq.get("name") or seq.get("type")
+
+
+def sequence_type_problem(seq: dict, application: str) -> Optional[str]:
+    """The type complaint for one sequence under `application`, or None.
+
+    The pydantic models cannot decide this -- the union admits every type;
+    which subset a rig offers lives in the config's application. One copy,
+    read by the entry points' pre-run check and the GUI's live per-row
+    validation, like sequence_port_problems for ports."""
+    allowed = types_for_application(application)
+    if seq.get("type") in allowed:
+        return None
+    return (f"{seq.get('type')}: not a {application} sequence type "
+            f"(this rig offers {', '.join(allowed)})")
+
+
+def check_types_against_application(sequences: list[dict], config) -> None:
+    """Raise ValueError if a sequence's type is not offered by this rig's
+    application.
+
+    Until now only the GUI's Add dialog consulted APPLICATION_SEQUENCES: a
+    wrong-application file passed loading and the port check, silently
+    degraded the estimate to its fallback, and failed only at run time --
+    mid-experiment, hours in. Reached through validate_sequences, beside
+    check_ports_against_config.
+    """
+    problems = []
+    for index, seq in enumerate(sequences):
+        problem = sequence_type_problem(seq, config.application)
+        if problem is not None:
+            problems.append(f"sequence {index} ({sequence_label(seq)}): {problem}")
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
+def validate_sequences(sequences: list[dict], config) -> None:
+    """Everything a run must pass at time zero, in one call: ports within
+    the rig's range, types the rig's application offers.
+
+    FluidicsSystem.run calls this, so nothing starts without it, whoever
+    starts the run -- a script or an embedded application reaching the
+    facade had no gate at all until it moved there, and a port the rig
+    lacks then surfaced from SelectorValveSystem mid-experiment, hours
+    in. Two callers check earlier for reasons the facade cannot serve:
+    the GUI so a bad row never reaches the estimate or the confirm
+    dialog, the CLI so a bad file is refused before the devices are
+    brought up."""
+    check_ports_against_config(sequences, config)
+    check_types_against_application(sequences, config)
+
+
+def sequence_problem(seq: dict, application: str, ports) -> Optional[str]:
+    """The verdict on one sequence, as a message or None -- the order the
+    complaints are asked in, in one place.
+
+    The type first: a wrong-application row is also union-valid, and for
+    an unknown type this message beats the union's tag complaint. A pure
+    question -- the caller's dict is never rewritten; the coercion happens
+    on a copy here, and for real in SequenceListAdapter.
+    """
+    type_problem = sequence_type_problem(seq, application)
+    if type_problem is not None:
+        return type_problem
+    try:
+        validated = SequenceListAdapter.validate_python([seq])
+    except ValidationError as e:
+        first = e.errors()[0]
+        field = ".".join(str(part) for part in first["loc"][2:]) or "sequence"
+        return f"{field}: {first['msg']}"
+    problems = sequence_port_problems(validated[0].model_dump(), ports)
+    if problems:
+        return "; ".join(problems) + f": {port_range_note(ports)}"
+    return None
 
 
 def check_ports_against_config(sequences: list[dict], config) -> None:
@@ -256,24 +360,45 @@ def check_ports_against_config(sequences: list[dict], config) -> None:
     The pydantic models cannot do this -- the upper bound lives in the rig
     config, not the sequence file -- and until now nothing did: an
     out-of-range port survived loading and reached SelectorValveSystem at
-    run time, hours into an experiment. Both entry points call this before
-    anything moves, so a typo fails at time zero with the sequence named.
+    run time, hours into an experiment. Reached through validate_sequences,
+    so a typo fails at time zero with the sequence named.
     """
-    limit = available_port_count(config)
+    ports = available_ports(config)
     problems = []
     for index, seq in enumerate(sequences):
-        label = seq.get("name") or seq["type"]
-        problems.extend(f"sequence {index} ({label}): {problem}"
-                        for problem in sequence_port_problems(seq, limit))
+        problems.extend(f"sequence {index} ({sequence_label(seq)}): {problem}"
+                        for problem in sequence_port_problems(seq, ports))
     if problems:
-        raise ValueError(
-            f"Ports out of range -- this configuration has ports "
-            f"1..{limit}: " + "; ".join(problems))
+        raise ValueError(f"Ports out of range -- {port_range_note(ports)}: "
+                         + "; ".join(problems))
+
+
+# Tied to the field it has to agree with, rather than spelled again.
+_INCLUDE = TypeAdapter(SequenceBase.model_fields["include"].annotation)
+
+
+def is_included(seq: dict) -> bool:
+    """The include field, defaulting on -- the one spelling of what the
+    editor's checkbox means and of what a run takes.
+
+    Coerced the way the models coerce it, not by truthiness, so what a
+    run takes cannot disagree with what the row validates as; a value
+    even pydantic cannot read counts as included, where the row's own
+    verdict stops it. Already-boolean values (every row the loaders and
+    the checkbox produce) skip the adapter.
+    """
+    value = seq.get("include", True)
+    if value is True or value is False:
+        return value
+    try:
+        return _INCLUDE.validate_python(value)
+    except ValidationError:
+        return True
 
 
 def get_included_sequences(sequences: list[dict]) -> list[dict]:
     """Return only sequences where include is True."""
-    return [seq for seq in sequences if seq.get("include", True)]
+    return [seq for seq in sequences if is_included(seq)]
 
 
 def get_fields_for_type(seq_type: str) -> dict:
