@@ -16,13 +16,26 @@ Automated liquid handling system for microfluidics experiments. Supports MERFISH
 
 ### Firmware
 
-Requires [PlatformIO](https://platformio.org/).
+Requires [PlatformIO](https://platformio.org/). One firmware tree builds two targets; flash the one for the controller board in the rig:
+
+| Controller board | Target | What it drives |
+|---|---|---|
+| V2 / V3 | `teensy41` | Everything: selector valves, flow sensors, disc pump, solenoid valves, bubble and pressure sensors |
+| FLUIDICS V4 SIMPLE (v4s) | `teensy41_v4s` | Selector valves and flow sensors only. It refuses the disc pump, so it cannot run Open Chamber |
 
 ```bash
 cd firmware
-pio run                # Build
-pio run -t upload      # Upload to Teensy 4.1
+pio run -e teensy41 -t upload        # Flash a V2/V3 board
+pio run -e teensy41_v4s -t upload    # Flash a FLUIDICS V4 SIMPLE board
+pio run -e teensy41 -e teensy41_v4s  # Build both without flashing
 ```
+
+Connect the Teensy over USB and name the target with `-e`. A bare `pio run -t upload` flashes `teensy41`. If the upload does not start, press the program button on the Teensy.
+
+Firmware and software go together: reflash after pulling changes that touch `firmware/`. The software checks which build the controller runs every time it starts:
+
+- Firmware older than the software: a notice asking for a reflash, and the rig still starts.
+- Firmware on another protocol version, or the v4s build with an Open Chamber config: it refuses to start and names the command to flash.
 
 ### Software
 
