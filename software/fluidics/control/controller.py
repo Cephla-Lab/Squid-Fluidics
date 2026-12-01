@@ -344,7 +344,9 @@ class FluidController(Microcontroller, PacketSubscribers):
         byte 13-14  : pump power
         byte 15-16  : flow sensor slot 2 reading (index 0 / J20)
         byte 17     : Selector valve 6 position
-        byte 18-22  : reserved, 0 (were pressure readings no build populated)
+        byte 18     : firmware identity: board (high nibble), protocol version
+                      (low nibble); 0 from firmware that predates it
+        byte 19-22  : reserved, 0 (were pressure readings no build populated)
         byte 23-24  : flow sensor slot 0 reading (index 1 / J15)
         byte 25-26  : flow sensor slot 1 reading (index 2 / J17)
         byte 27     : elapsed time since the start of the last internal program (in seconds)
@@ -372,7 +374,11 @@ class FluidController(Microcontroller, PacketSubscribers):
 
         vol_ul = (float(to_int16((int(msg[28]) << 8) + msg[29])) / np.iinfo(np.int16).max) * MCU_CONSTANTS.VOLUME_UL_MAX
 
+        firmware_board, firmware_protocol_version = split_byte(msg[IDENTITY_OFFSET])
+
         return {
+            "firmware_board": firmware_board,
+            "firmware_protocol_version": firmware_protocol_version,
             "MCU_received_command_UID": MCU_received_command_UID,
             "MCU_received_command": MCU_received_command,
             "MCU_command_execution_status": MCU_command_execution_status,
@@ -950,7 +956,11 @@ class FluidControllerSimulation(PacketSubscribers):
 
     def __init__(self, serial_number, use_cobs = True, log_measurements = False, debug = False):
         self.data = {
-            'selector_valves_pos': {i: 1 for i in range(len(VALVE_POS_OFFSETS))}
+            'selector_valves_pos': {i: 1 for i in range(len(VALVE_POS_OFFSETS))},
+            # The simulated rig is a V2/V3 board on this software's protocol:
+            # the build either application can run on.
+            'firmware_board': BOARD_ID.V2_V3,
+            'firmware_protocol_version': PROTOCOL_VERSION,
         }
         # Every command asked of it, in order -- the record the time estimate
         # reads valve moves from, the way it reads chains from the pump's

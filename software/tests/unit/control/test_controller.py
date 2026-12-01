@@ -108,6 +108,22 @@ class TestParsePacket:
         assert parsed["MCU_received_command_UID"] == 513
         assert parsed["MCU_command_execution_status"] == COMMAND_STATUS.IN_PROGRESS
 
+    def test_the_identity_byte_splits_into_board_and_protocol_version(self):
+        """Byte 18: high nibble the board the build is for, low nibble the
+        protocol version. Swapping the nibbles would read a v4s build at
+        protocol 1 as board 1 at protocol 2."""
+        fc = _bare_controller()
+        msg = _make_packet()
+        msg[18] = 0x21
+        parsed = fc._parse_packet(msg)
+        assert parsed["firmware_board"] == 2
+        assert parsed["firmware_protocol_version"] == 1
+
+    def test_firmware_that_predates_identity_reads_as_zero(self):
+        fc = _bare_controller()
+        parsed = fc._parse_packet(_make_packet())
+        assert (parsed["firmware_board"], parsed["firmware_protocol_version"]) == (0, 0)
+
 
 class TestPublishStatus:
     def test_publish_makes_status_readable(self):

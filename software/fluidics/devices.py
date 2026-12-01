@@ -21,6 +21,7 @@ from functools import partial
 from .control._def import CMD_SET
 from .control.controller import FluidController, FluidControllerSimulation
 from .control.disc_pump import DiscPump
+from .control.firmware import check_firmware
 from .control.flow_sensor import start_flow_sensors
 from .control.selector_valve import SelectorValveSystem
 from .control.syringe_pump import SyringePump, SyringePumpSimulation
@@ -37,6 +38,7 @@ from .open_chamber_operations import OpenChamberOperations
 ISSUE_TEMPERATURE_CONTROLLER = "temperature_controller"
 ISSUE_FLOW_SENSORS = "flow_sensors"
 ISSUE_DRAW_PROTECTION = "draw_protection"
+ISSUE_FIRMWARE = "firmware"
 
 
 _logger = logging.getLogger(__name__)
@@ -225,6 +227,17 @@ def build_devices(config, simulation=False, on_issue=None, run_control=None,
         # RheoLink protocol), so initializing one during that home would fail
         # it as "not responding".
         controller.clear()
+
+        # Before anything else is asked of it. The wrong build does not fail
+        # loudly on its own -- the v4s one answers CMD_INVALID to the disc
+        # pump and the run carries on without aspirating -- so it is judged
+        # here, off the packet clear() has just waited for.
+        status = controller.get_mcu_status()
+        _logger.info("Controller firmware: board id %s, protocol version %s.",
+                     status["firmware_board"], status["firmware_protocol_version"])
+        notice = check_firmware(status, config)
+        if notice:
+            on_issue(ISSUE_FIRMWARE, notice)
 
         try:
             flow_sensors = start_flow_sensors(controller, config, simulation)

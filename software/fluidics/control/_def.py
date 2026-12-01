@@ -8,6 +8,16 @@ MCU_MSG_LENGTH = 30
 VALVE_POS_OFFSETS = (6, 7, 8, 9, 10, 17)   # selector-valve slot -> byte
 FLOW_SLOT_OFFSETS = (23, 25, 15)           # flow-sensor slot -> first of two bytes
 
+# Firmware identity, one status byte (bus_rules.h): high nibble the board the
+# build is for, low nibble the protocol version. Firmware flashed before the
+# byte existed sends 0 for both. fluidics/control/firmware.py judges it.
+IDENTITY_OFFSET = 18
+PROTOCOL_VERSION = 1
+
+class BOARD_ID:
+  V2_V3 = 1   # the teensy41 target: V2 and V3 boards
+  V4S = 2     # the teensy41_v4s target: FLUIDICS V4 SIMPLE
+
 # MCU - COMPUTER
 T_DIFF_COMPUTER_MCU_MISMATCH_FAULT_THRESHOLD_SECONDS = 3
 

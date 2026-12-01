@@ -919,6 +919,18 @@ class TestBringupDialogs:
             stub, ISSUE_DRAW_PROTECTION, "Draw protection is configured for syringe_draw ...")
         assert shown == [("Flow Sensor", "Draw protection is configured for syringe_draw ...")]
 
+    def test_a_firmware_notice_is_titled_for_the_controller(self, monkeypatch):
+        """Old firmware lets the rig come up; the operator is told under a
+        title that says which device to reflash, not the catch-all one."""
+        from fluidics.devices import ISSUE_FIRMWARE
+        shown = []
+        monkeypatch.setattr(gui.QMessageBox, "warning",
+                            lambda parent, title, text: shown.append((title, text)))
+        stub = SimpleNamespace(_BRINGUP_HINTS=gui.FluidicsControlGUI._BRINGUP_HINTS)
+        gui.FluidicsControlGUI._report_bringup_issue(
+            stub, ISSUE_FIRMWARE, "The controller's firmware does not say ...")
+        assert shown == [("Controller Firmware", "The controller's firmware does not say ...")]
+
 
 class TestReAnchoring:
     """When a sequence completes, what remains is the estimate of the plan

@@ -42,6 +42,7 @@ void test_packet_bytes_are_claimed_once_and_never_in_fixed_fields(void) {
     claimed[FLOW_SLOT_OFFSET[i]]++;
     claimed[FLOW_SLOT_OFFSET[i] + 1]++;
   }
+  claimed[IDENTITY_OFFSET]++;
   for (uint8_t b = 0; b < 30; b++) {
     TEST_ASSERT_TRUE_MESSAGE(claimed[b] <= 1, "a packet byte is claimed twice");
     // 0-5 header, 11-12 solenoids, 13-14 pump power, 27-29 time and volume
@@ -51,6 +52,16 @@ void test_packet_bytes_are_claimed_once_and_never_in_fixed_fields(void) {
   }
 }
 
+void test_identity_byte_is_board_high_nibble_protocol_low_nibble(void) {
+  TEST_ASSERT_EQUAL_HEX8(0x10 | PROTOCOL_VERSION, identity_byte(BOARD_ID_V2_V3));
+  TEST_ASSERT_EQUAL_HEX8(0x20 | PROTOCOL_VERSION, identity_byte(BOARD_ID_V4S));
+}
+
+void test_identity_is_never_the_zero_old_firmware_sends(void) {
+  TEST_ASSERT_NOT_EQUAL(0, identity_byte(BOARD_ID) & 0x0F);
+  TEST_ASSERT_NOT_EQUAL(0, identity_byte(BOARD_ID) >> 4);
+}
+
 int main(int argc, char **argv) {
   UNITY_BEGIN();
   RUN_TEST(test_valve_address_valid_accepts_the_idex_range);
@@ -58,5 +69,7 @@ int main(int argc, char **argv) {
   RUN_TEST(test_0x10_is_the_flow_sensor_on_the_wire);
   RUN_TEST(test_flow_slot_for_bus);
   RUN_TEST(test_packet_bytes_are_claimed_once_and_never_in_fixed_fields);
+  RUN_TEST(test_identity_byte_is_board_high_nibble_protocol_low_nibble);
+  RUN_TEST(test_identity_is_never_the_zero_old_firmware_sends);
   return UNITY_END();
 }

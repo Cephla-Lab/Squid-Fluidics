@@ -9,7 +9,7 @@ defines involved are flat integer literals) and compare.
 
 When one of these fails, the fix is never "edit the test": change both sides
 together, and remember the rig only picks up the firmware half after a
-reflash (`pio run -t upload`).
+reflash (`pio run -e <target> -t upload`).
 
 Deliberate asymmetries, so failures mean something:
 - CMD_SET and COMMAND_STATUS must match the firmware enums exactly, both
@@ -180,3 +180,57 @@ class TestPacketAndAddressMirrors:
         from fluidics.control.flow_sensor import PACKET_SLOT_BY_INDEX
         firmware = parse_array("bus_rules.h", "FLOW_SLOT_BUS")
         assert {bus: slot for slot, bus in enumerate(firmware)} == PACKET_SLOT_BY_INDEX
+
+
+class TestIdentityMirrors:
+    """The identity byte (bus_rules.h) against the host, and the PlatformIO
+    targets the host's reflash advice names."""
+
+    def test_protocol_version(self):
+        assert _def.PROTOCOL_VERSION == parse_define("bus_rules.h", "PROTOCOL_VERSION")
+
+    def test_identity_byte_offset(self):
+        assert _def.IDENTITY_OFFSET == parse_define("bus_rules.h", "IDENTITY_OFFSET")
+
+    def test_board_ids_match_exactly(self):
+        firmware = parse_enum("bus_rules.h", "BoardId_t")
+        assert {name.removeprefix("BOARD_ID_"): value
+                for name, value in firmware.items()} == _members(_def.BOARD_ID)
+
+    def test_the_identity_byte_is_no_other_fields(self):
+        taken = set(_def.VALVE_POS_OFFSETS)
+        for offset in _def.FLOW_SLOT_OFFSETS:
+            taken |= {offset, offset + 1}
+        assert _def.IDENTITY_OFFSET not in taken
+
+
+def _platformio():
+    import configparser
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.read(FIRMWARE / "platformio.ini")
+    return ini
+
+
+class TestUploadTargets:
+    def test_a_bare_upload_flashes_one_build(self):
+        """`pio run -t upload` processes every default env in turn. With both
+        Teensy targets listed it flashed one after the other and left the v4s
+        build -- which refuses the disc pump -- on whatever board was
+        plugged in."""
+        defaults = _platformio()["platformio"]["default_envs"].split(",")
+        assert [env.strip() for env in defaults] == ["teensy41"]
+
+    def test_each_board_has_the_target_the_reflash_advice_names(self):
+        from fluidics.control.firmware import UPLOAD_ENVS
+        ini = _platformio()
+        assert set(UPLOAD_ENVS) == set(_members(_def.BOARD_ID).values())
+        for env in UPLOAD_ENVS.values():
+            assert ini.has_section(f"env:{env}"), f"no [env:{env}] in platformio.ini"
+
+    def test_only_the_v4s_target_builds_the_v4s_profile(self):
+        from fluidics.control.firmware import UPLOAD_ENVS
+        ini = _platformio()
+        flags = {board: ini.get(f"env:{env}", "build_flags", fallback="")
+                 for board, env in UPLOAD_ENVS.items()}
+        assert "BOARD_V4S" in flags[_def.BOARD_ID.V4S]
+        assert "BOARD_V4S" not in flags[_def.BOARD_ID.V2_V3]

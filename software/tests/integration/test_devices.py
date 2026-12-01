@@ -65,6 +65,59 @@ class TestBuildDevicesSimulation:
         assert issues.issues == []
 
 
+def _controller_reporting(board, protocol):
+    """The simulated controller, saying it runs another firmware."""
+    class Reporting(FluidControllerSimulation):
+        instances = []
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.data["firmware_board"] = board
+            self.data["firmware_protocol_version"] = protocol
+            self.closed = False
+            Reporting.instances.append(self)
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    return Reporting
+
+
+class TestFirmwareCheckAtBringUp:
+    def test_the_simulated_rig_runs_firmware_both_applications_can_use(
+            self, flow_cell_config, open_chamber_config, built):
+        for config in (flow_cell_config, open_chamber_config):
+            issues = RecordingIssues()
+            built(config, simulation=True, on_issue=issues)
+            assert issues.issues == []
+
+    def test_firmware_that_predates_identity_is_reported_and_the_rig_comes_up(
+            self, flow_cell_config, monkeypatch, built):
+        monkeypatch.setattr(devices_module, "FluidControllerSimulation",
+                            _controller_reporting(board=0, protocol=0))
+        issues = RecordingIssues()
+        devices = built(flow_cell_config, simulation=True, on_issue=issues)
+        assert [kind for kind, _ in issues.issues] == ["firmware"]
+        assert isinstance(devices.selector_valves, SelectorValveSystem)
+
+    def test_the_v4s_build_stops_an_open_chamber_rig_before_anything_moves(
+            self, open_chamber_config, monkeypatch):
+        """Refused right after CLEAR: no valve is initialized or homed and the
+        disc pump is never addressed -- and the controller it opened is
+        closed again."""
+        from fluidics.control._def import CMD_SET
+        from fluidics.errors import DeviceError
+        reporting = _controller_reporting(board=2, protocol=1)
+        monkeypatch.setattr(devices_module, "FluidControllerSimulation", reporting)
+        with pytest.raises(DeviceError, match="disc pump"):
+            build_devices(open_chamber_config, simulation=True, instant=True)
+        (controller,) = reporting.instances
+        assert [sent[0] for sent in controller.sent] == [
+            CMD_SET.STOP_CLOSED_LOOP, CMD_SET.CLEAR]
+        assert controller.closed
+
+
 class TestSurvivableFailures:
     """The GUI's degradation policy, now shared: a missing temperature
     controller or failed flow sensors are reported and left out, not fatal.
