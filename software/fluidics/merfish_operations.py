@@ -2,6 +2,7 @@ import logging
 from .errors import Cancelled, OperationError
 from .flow_monitor import DrawGuard
 from . import sequence_utils
+from .sequences import waits_for_target
 
 _logger = logging.getLogger(__name__)
 
@@ -70,7 +71,7 @@ class MERFISHOperations():
         elif seq_type == "set_temperature":
             sequence_utils.set_temperature(self.tc, sequence['temperature'],
                                            self.run_control,
-                                           wait=sequence.get('wait', True))
+                                           wait=waits_for_target(sequence))
         else:
             raise ValueError(f"Unknown sequence type: {seq_type}")
 

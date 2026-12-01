@@ -140,6 +140,15 @@ def moved_ul(sp, kind):
     return sum(op[2] for op in sp.executed_ops if op[0] == kind)
 
 
+def refuses_temperature_reads(tc):
+    """Any read of `tc`'s temperature now fails the test: a step told not
+    to wait must never look."""
+    def get_actual_temperature(channel):
+        raise AssertionError("read the temperature of a step told not to wait")
+
+    tc.get_actual_temperature = get_actual_temperature
+
+
 def in_a_fresh_interpreter(code):
     """Run `code` in a new interpreter under software/ and return its
     stdout. For the import-contract tests: this session has gui (and so

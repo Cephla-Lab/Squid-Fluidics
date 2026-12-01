@@ -6,6 +6,8 @@ from fluidics.control.temperature_controller import TCMControllerSimulation
 from fluidics.errors import AbortRequested, OperationError, RunControl
 from fluidics.sequence_utils import set_temperature
 
+from ..conftest import refuses_temperature_reads
+
 
 class _StuckController:
     """Test stub: targets are stored, but actuals never converge."""
@@ -131,9 +133,5 @@ class TestSetTemperatureWithoutWaiting:
         """Not one look: a unit that has stopped answering reads must not
         fail a step that was told not to care where the temperature is."""
         tc = _StuckController(channels=1, stabilization_timeout_seconds=5)
-
-        def get_actual_temperature(channel):
-            raise AssertionError("read the temperature of a step told not to wait")
-
-        tc.get_actual_temperature = get_actual_temperature
+        refuses_temperature_reads(tc)
         set_temperature(tc, 50.0, control, wait=False)
